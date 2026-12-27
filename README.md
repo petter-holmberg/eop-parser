@@ -1,6 +1,6 @@
 # A functional parser for the Elements of Programming language
 
-By Petter Holmberg, 2021
+By Petter Holmberg, 2021/2026
 
 This program implements a (partial) functional parser for the subset of C++
 used in the book Elements of Programming (see elementsofprogramming.com).
@@ -17,7 +17,13 @@ object, and the tree can be pruned of redundant nodes.
 For simplicity, no expansion of template instantiations is performed if the
 parsers encounter a name that would correspond to a prior template definition.
 A complete parser for the language would need to handle this case.
-Comments are also not parsed. They can be removed in a pre-parsing phase.
+Comments are removed in a separate pass before parsing, so they do not
+appear in the syntax tree, the formatted source code or the JSON object.
+
+Source code can be entered over several lines. Parsing starts when the code
+ends in `;` or `}` and all parentheses, brackets and braces are closed, or
+after two empty lines in a row. Commands are recognised at the `>>` prompt,
+not inside unfinished code.
 
 ## Building
 
@@ -37,3 +43,12 @@ Visual Studio:
 cmake -S . -B build-msvc -G "NMake Makefiles" -DCMAKE_CXX_COMPILER=cl
 cmake --build build-msvc
 ```
+
+Run the tests after building:
+
+```sh
+ctest --test-dir build -C Release --output-on-failure
+```
+
+Use `build-msvc` instead of `build` for the MSVC commands above.
+Tests are enabled by default; configure with `-DBUILD_TESTING=OFF` to omit them.

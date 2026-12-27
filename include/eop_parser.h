@@ -77,6 +77,8 @@ auto eop_real(std::string_view input) -> Parsed_t<Eop>;
 
 auto eop_comment(std::string_view input) -> Parsed_t<Eop>;
 
+auto remove_comments(std::string_view input) -> std::string;
+
 auto eop_basic_type(std::string_view input) -> Parsed_t<Eop>;
 
 auto eop_expression(std::string_view input) -> Parsed_t<Eop>;

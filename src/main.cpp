@@ -29,6 +29,7 @@ For more information, please refer to <http://unlicense.org>
 
 #include "eop_ast.h"
 #include "eop_parser.h"
+#include "eop_console.h"
 
 std::string fmt(Parsed_t<Eop> const& x)
 {
@@ -48,6 +49,24 @@ std::string json(Parsed_t<Eop> const& x)
     }
 }
 
+auto read_entry(std::istream& input, std::ostream& output) -> std::string
+{
+    std::string source;
+    std::string line;
+    auto const blank = [](std::string_view text)
+        {
+            return remove_comments(text).find_first_not_of(" \t\r\n\v\f") == std::string::npos;
+        };
+    output << "\n\n>> ";
+    while (!entry_finished(source) && std::getline(input, line)) {
+        source = blank(source) ? line + '\n' : source + line + '\n';
+        if (!entry_finished(source)) {
+            output << (blank(source) ? ">> " : ".. ");
+        }
+    }
+    return source;
+}
+
 int main()
 {
     std::string help{
@@ -56,61 +75,48 @@ int main()
         "   q : quit\n"
         "   f : format code\n"
         "   j : json-format AST\n"
-        "   p : prune AST"
+        "   p : prune AST\n"
+        "Source code can span several lines. It is parsed when it ends in ; or } and all\n"
+        "brackets are closed, or after two empty lines. Commands only work at the >> prompt."
     };
 
     std::cout << help;
 
-    std::string input;
     Parsed_t<Eop> result;
 
-    while (true)
+    bool finished = false;
+    while (!finished)
     {
-        std::cout << "\n\n>> ";
-        std::getline(std::cin, input);
-
-        if (input == "?") {
+        auto const input = read_entry(std::cin, std::cout);
+        if (remove_comments(input).find_first_not_of(" \t\r\n\v\f") == std::string::npos || input == "q\n") {
+            finished = true;
+        } else if (input == "?\n") {
             std::cout << '\n' << help;
-        }
-
-        if (input == "q") {
-            break;
-        }
-
-        if (input == "f") {
+        } else if (input == "f\n") {
             std::cout << '\n' << fmt(result);
-            continue;
-        }
-
-        if (input == "j")
-        {
+        } else if (input == "j\n") {
             std::cout << '\n' << json(result);
-            continue;
-        }
-
-        if (input == "p")
-        {
+        } else if (input == "p\n") {
             if (result) {
                 Eval eval;
                 result->first = prune(result->first, eval);
                 std::cout << "\nPruning successful!";
-                continue;
             } else {
                 std::cout << "\nError: No AST to parse!";
-                continue;
-            }
-        }
-
-        auto ans = eop_declaration(input);
-        if (ans) {
-            if (ans->second.empty()) {
-                std::cout << "\nParsing successful!";
-                result = ans;
-            } else {
-                std::cout << "\nError: '" << ans->second << "' not parsed!";
             }
         } else {
-            std::cout << "\nError: Parsing failed!";
+            auto const uncommented = remove_comments(input);
+            auto ans = token(eop_declaration)(uncommented);
+            if (ans) {
+                if (ans->second.empty()) {
+                    std::cout << "\nParsing successful!";
+                    result = {{ans->first, {}}};
+                } else {
+                    std::cout << "\nError: '" << ans->second << "' not parsed!";
+                }
+            } else {
+                std::cout << "\nError: Parsing failed!";
+            }
         }
     }
 

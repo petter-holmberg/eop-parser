@@ -322,6 +322,19 @@ auto eop_comment(string_view input) -> Parsed_t<Eop>
     )(input);
 }
 
+// Replace each comment with a space so it still separates tokens.
+auto remove_comments(string_view input) -> string
+{
+    string output;
+    output.reserve(input.size());
+    for (auto start = input.find("//"); start != string_view::npos; start = input.find("//")) {
+        output.append(input.substr(0, start)) += ' ';
+        input.remove_prefix(std::min(input.find_first_of("\r\n", start), input.size()));
+    }
+    output.append(input);
+    return output;
+}
+
 /*
 Basic Types
 
