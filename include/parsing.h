@@ -33,6 +33,7 @@ For more information, please refer to <http://unlicense.org>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -159,7 +160,42 @@ requires std::regular_invocable<F, Parser_value_t<Ps>...>
 constexpr Parser auto
 sequence(F func, Ps... parsers)
 {
-    return (unit(func) ^ ... ^ parsers);
+    if constexpr (sizeof...(Ps) == 0) {
+        return unit(func);
+    } else {
+        constexpr bool applies_early = []<std::size_t... I>(std::index_sequence<I...>)
+        {
+            return ([]<std::size_t... J>(std::index_sequence<J...>)
+            {
+                return std::invocable<F, Parser_value_t<std::tuple_element_t<J, std::tuple<Ps...>>>...> ||
+                    std::invocable<F const&, Parser_value_t<std::tuple_element_t<J, std::tuple<Ps...>>> const&...>;
+            }(std::make_index_sequence<I + 1>{}) || ...);
+        }(std::make_index_sequence<sizeof...(Ps) - 1>{});
+
+        // Preserve callbacks that apply before the last parser, rather than curry.
+        if constexpr (applies_early) {
+            return (unit(func) ^ ... ^ parsers);
+        } else {
+            return [func, parser_tuple = std::tuple{parsers...}](std::string_view input)
+                -> Parsed_t<std::invoke_result_t<F, Parser_value_t<Ps>...>>
+            {
+                auto parse = [&]<std::size_t I>(auto const& self, std::string_view rest, auto const&... values)
+                    -> Parsed_t<std::invoke_result_t<F, Parser_value_t<Ps>...>>
+                {
+                    if constexpr (I == sizeof...(Ps)) {
+                        return {{std::invoke(func, values...), rest}};
+                    } else {
+                        if (auto const& result = std::invoke(std::get<I>(parser_tuple), rest)) {
+                            return self.template operator()<I + 1>(self, result->second, values..., result->first);
+                        } else {
+                            return {};
+                        }
+                    }
+                };
+                return parse.template operator()<0>(parse, input);
+            };
+        }
+    }
 }
 
 template <typename T, Parser P, std::regular_invocable<T, Parser_value_t<P>> F>
@@ -242,10 +278,37 @@ operator|(P p, Q q)
 constexpr Parser auto
 choice(Parser auto parser, Parser auto... parsers)
 {
-    if constexpr (std::is_pointer_v<decltype(parser)>) {
-        return ([parser](auto input){ return std::invoke(parser, input); } | ... | parsers);
+    if constexpr (sizeof...(parsers) == 0) {
+        if constexpr (std::is_pointer_v<decltype(parser)>) {
+            return [parser](auto input){ return std::invoke(parser, input); };
+        } else {
+            return parser;
+        }
+    } else if constexpr ((std::same_as<Parser_result_t<decltype(parser)>, Parser_result_t<decltype(parsers)>> && ...)) {
+        return [parser_tuple = std::tuple{parser, parsers...}](std::string_view input)
+            -> Parser_result_t<decltype(parser)>
+        {
+            auto choose = [&]<std::size_t I>(auto const& self) -> Parser_result_t<decltype(parser)>
+            {
+                if constexpr (I == sizeof...(parsers)) {
+                    return std::invoke(std::get<I>(parser_tuple), input);
+                } else {
+                    if (auto const& result = std::invoke(std::get<I>(parser_tuple), input)) {
+                        return result;
+                    } else {
+                        return self.template operator()<I + 1>(self);
+                    }
+                }
+            };
+            return choose.template operator()<0>(choose);
+        };
     } else {
-        return (parser | ... | parsers);
+        // The fold performs each intermediate result conversion.
+        if constexpr (std::is_pointer_v<decltype(parser)>) {
+            return ([parser](auto input){ return std::invoke(parser, input); } | ... | parsers);
+        } else {
+            return (parser | ... | parsers);
+        }
     }
 }
 
@@ -273,7 +336,19 @@ pass_empty(P p, Q q)
 constexpr Parser auto
 skip(Parser auto p, Parser auto q)
 {
-    return choice(chain(p, [q](auto){ return q; }), q);
+    // The continuation gets a fresh copy, independent of the fallback's state.
+    return [p, followed = q, q](std::string_view input) -> Parser_result_t<decltype(q)>
+    {
+        if (auto const& prefix = std::invoke(p, input)) {
+            if (auto const& result = std::invoke(decltype(q)(followed), prefix->second)) {
+                return result;
+            } else {
+                return std::invoke(q, input);
+            }
+        } else {
+            return std::invoke(q, input);
+        }
+    };
 }
 
 template <typename Pr, Parser P = decltype(item)>
@@ -281,16 +356,21 @@ requires std::predicate<Pr, Parser_value_t<P>>
 constexpr Parser auto
 satisfy(Pr pred, P parser = item)
 {
-    return chain(
-        parser,
-        [pred](auto const& th) -> Parser auto
-        {
-            return [pred, th](std::string_view input) -> Parsed_t<Parser_value_t<P>>
+    return [pred, parser](std::string_view input) -> Parsed_t<Parser_value_t<P>>
+    {
+        if (auto const& result = std::invoke(parser, input)) {
+            return [pred, th = result->first](std::string_view rest) -> Parsed_t<Parser_value_t<P>>
             {
-                if (std::invoke(pred, th)) return {{th, input}}; else return {};
-            };
+                if (std::invoke(pred, th)) {
+                    return {{th, rest}};
+                } else {
+                    return {};
+                }
+            }(result->second);
+        } else {
+            return {};
         }
-    );
+    };
 }
 
 template <Parser P>
@@ -299,10 +379,11 @@ maybe(P parser)
 {
     return [parser](std::string_view input) -> Parsed_t<std::optional<Parser_value_t<P>>>
     {
-        return choice(
-            chain(parser, [](auto const& thing){ return unit(std::optional{thing}); }),
-            unit(std::optional<Parser_value_t<P>>{})
-        )(input);
+        if (auto const& result = chain(parser, [](auto const& thing){ return unit(std::optional{thing}); })(input)) {
+            return result;
+        } else {
+            return unit(std::optional<Parser_value_t<P>>{})(input);
+        }
     };
 }
 
@@ -356,9 +437,21 @@ inline Parser auto separator = choice(eol, sequence([](auto ch){ return std::str
 constexpr Parser auto
 token(Parser auto parser)
 {
-    return sequence(
-        [](auto const& thing, auto){ return thing; },
-        skip(whitespace, parser),
-        whitespace
-    );
+    return [parser, spaces = whitespace](std::string_view input) -> Parser_result_t<decltype(parser)>
+    {
+        if (auto const& leading = spaces(input)) {
+            if (auto const& result = std::invoke(parser, leading->second)) {
+                if (auto const& rest = spaces(result->second)) {
+                    return {{std::invoke([](auto const& thing, auto){ return thing; },
+                                        result->first, rest->first), rest->second}};
+                } else {
+                    return {};
+                }
+            } else {
+                return {};
+            }
+        } else {
+            return {};
+        }
+    };
 }

@@ -26,6 +26,7 @@ For more information, please refer to <http://unlicense.org>
 */
 
 #include <algorithm>
+#include <charconv>
 #include <memory>
 
 #include "eop_parser.h"
@@ -34,7 +35,142 @@ For more information, please refer to <http://unlicense.org>
 using std::string;
 using std::string_view;
 
-std::vector<string> template_names;
+namespace {
+
+constexpr bool identifier_character(char ch)
+{
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+        (ch >= '0' && ch <= '9') || ch == '_';
+}
+
+constexpr Parser auto keyword(string_view word)
+{
+    return [word](string_view input) -> Parsed_t<string>
+    {
+        if (input.starts_with(word) &&
+            (input.size() == word.size() || !identifier_character(input[word.size()]))) {
+            return {{string{word}, input.substr(word.size())}};
+        } else {
+            return {};
+        }
+    };
+}
+
+constexpr auto digits = [](string_view input) -> Parsed_t<string_view>
+{
+    auto const end = input.find_first_not_of("0123456789");
+    auto const count = end == string_view::npos ? input.size() : end;
+    if (count != 0) {
+        return {{input.substr(0, count), input.substr(count)}};
+    } else {
+        return {};
+    }
+};
+
+bool operand_follows(string_view input)
+{
+    auto const rest = whitespace(input)->second;
+    return !rest.empty() && (identifier_character(rest.front()) || rest.front() == '-' ||
+        (rest.front() == '!' && !rest.starts_with("!=")) ||
+        (rest.size() > 1 && rest.front() == '.' && rest[1] >= '0' && rest[1] <= '9'));
+}
+
+auto explicit_template_name(string_view input) -> Parsed_t<Eop>
+{
+    return sequence(
+        [](auto const& name, auto, auto const& arguments, auto)
+        {
+            return Eop{Template_name{name, arguments}};
+        },
+        choice(eop_identifier, eop_operator),
+        token(symbol('<')),
+        token(eop_additive_list),
+        pass_empty(str(">="), symbol('>'))
+    )(input);
+}
+
+string_view after_word(string_view input)
+{
+    return {std::ranges::find_if_not(input, identifier_character), input.end()};
+}
+
+string_view after_brackets(string_view input)
+{
+    int depth = 0;
+    auto const end = std::ranges::find_if(input, [&depth](char ch)
+    {
+        depth += (ch == '(' || ch == '[') - (ch == ')' || ch == ']');
+        return depth == 0 || ch == ';' || ch == '{' || ch == '}';
+    });
+    return {end + (depth == 0), input.end()};
+}
+
+// Finds the text after name "<" additive_list ">" without parsing the list.
+auto after_template_name(string_view input) -> std::optional<string_view>
+{
+    auto const opening = sequence(
+        [](auto const&, auto){ return true; },
+        choice(eop_identifier, eop_operator),
+        token(symbol('<'))
+    )(input);
+    auto rest = opening ? opening->second : string_view{};
+    while (!rest.empty() && !rest.starts_with("&&") &&
+        (identifier_character(rest.front()) ||
+            string_view{"([.,+-*/%!& \t\r\n\v\f"}.find(rest.front()) != string_view::npos)) {
+        if (rest.front() == '(' || rest.front() == '[') {
+            rest = after_brackets(rest);
+        } else if (rest.front() == '.') {
+            rest = after_word(whitespace(rest.substr(1))->second);
+        } else if (identifier_character(rest.front())) {
+            auto const nested = after_template_name(rest);
+            rest = nested && !operand_follows(*nested) ? *nested : after_word(rest);
+        } else {
+            rest.remove_prefix(1);
+        }
+    }
+    if (rest.starts_with('>') && !rest.starts_with(">=")) {
+        return rest.substr(1);
+    } else {
+        return {};
+    }
+}
+
+auto template_name_or_identifier(string_view input, bool types) -> Parsed_t<Eop>
+{
+    auto const rest = after_template_name(input);
+    if (rest && types) {
+        return choice(explicit_template_name, eop_identifier)(input);
+    } else if (rest && !operand_follows(*rest)) {
+        return explicit_template_name(input);
+    } else {
+        return eop_identifier(input);
+    }
+}
+
+template <typename T, typename Node>
+auto number(string_view text, string_view rest) -> Parsed_t<Eop>
+{
+    T value{};
+    auto const result = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (result.ec == std::errc{} && result.ptr == text.data() + text.size()) {
+        return {{Eop{Node{value}}, rest}};
+    } else {
+        return {};
+    }
+
+}
+
+}
+
+static auto expression(string_view input, bool types) -> Parsed_t<Eop>;
+static auto conjunction(string_view input, bool types) -> Parsed_t<Eop>;
+static auto equality(string_view input, bool types) -> Parsed_t<Eop>;
+static auto relational(string_view input, bool types) -> Parsed_t<Eop>;
+static auto additive(string_view input, bool types) -> Parsed_t<Eop>;
+static auto multiplicative(string_view input, bool types) -> Parsed_t<Eop>;
+static auto prefix(string_view input, bool types) -> Parsed_t<Eop>;
+static auto postfix(string_view input, bool types) -> Parsed_t<Eop>;
+static auto primary(string_view input, bool types) -> Parsed_t<Eop>;
 
 /*
 Syntax Notation
@@ -69,24 +205,29 @@ auto eop_identifier(string_view input) -> Parsed_t<Eop>
 {
     return pass_empty(
         choice(
-            str("case"),
-            str("const"),
-            str("do"),
-            str("else"),
-            str("enum"),
-            str("false"),
-            str("goto"),
-            str("if"),
-            str("operator"),
-            str("requires"),
-            str("return"),
-            str("struct"),
-            str("switch"),
-            str("template"),
-            str("true"),
-            str("typedef"),
-            str("typename"),
-            str("while")
+            keyword("bool"),
+            keyword("break"),
+            keyword("case"),
+            keyword("const"),
+            keyword("do"),
+            keyword("double"),
+            keyword("else"),
+            keyword("enum"),
+            keyword("false"),
+            keyword("goto"),
+            keyword("if"),
+            keyword("int"),
+            keyword("operator"),
+            keyword("requires"),
+            keyword("return"),
+            keyword("struct"),
+            keyword("switch"),
+            keyword("template"),
+            keyword("true"),
+            keyword("typedef"),
+            keyword("typename"),
+            keyword("void"),
+            keyword("while")
         ),
         sequence(
             [](auto const& ch, auto const& str)
@@ -123,44 +264,44 @@ auto eop_boolean(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Boolean{str == "true"}};
         },
-        choice(str("false"), str("true"))
+        choice(keyword("false"), keyword("true"))
     )(input);
 }
 
 // integer = digit {digit}.
 auto eop_integer(string_view input) -> Parsed_t<Eop>
 {
-    return sequence(
-        [](auto const& str)
-        {
-            return Eop{Integer{std::stoi(str)}};
-        },
-        some(digit)
-    )(input);
+    if (auto const result = digits(input)) {
+        return number<int, Integer>(result->first, result->second);
+    } else {
+        return {};
+    }
 }
 
 // real = integer "." [integer] | "." integer.
 auto eop_real(string_view input) -> Parsed_t<Eop>
 {
-    return sequence(
-        [](auto const& str)
-        {
-            return Eop{Real{std::stod(str)}};
-        },
-        choice(
-            sequence(
-                [](auto const& x, auto, auto const y){ return fmt(x) + "." + (y ? fmt(*y) : string{}); },
-                eop_integer,
-                symbol('.'),
-                maybe(eop_integer)
-            ),
-            sequence(
-                [](auto, auto const& x){ return string{"."} + fmt(x); },
-                symbol('.'),
-                eop_integer
-            )
+    auto const result = choice(
+        sequence(
+            [input](auto const& whole, auto, auto const& fraction)
+            {
+                return input.substr(0, whole.size() + 1 + (fraction ? fraction->size() : 0));
+            },
+            digits,
+            symbol('.'),
+            maybe(digits)
+        ),
+        sequence(
+            [input](auto, auto const& fraction){ return input.substr(0, 1 + fraction.size()); },
+            symbol('.'),
+            digits
         )
     )(input);
+    if (result) {
+        return number<double, Real>(result->first, result->second);
+    } else {
+        return {};
+    }
 }
 
 /*
@@ -192,9 +333,9 @@ integer values, and double has IEEE 64-bit floating-point values:
 auto eop_basic_type(string_view input) -> Parsed_t<Eop>
 {
     return choice(
-        sequence([](auto const&){ return Eop{Basic_type{Basic_type::Type::bool_v}}; }, str("bool")),
-        sequence([](auto const&){ return Eop{Basic_type{Basic_type::Type::int_v}}; }, str("int")),
-        sequence([](auto const&){ return Eop{Basic_type{Basic_type::Type::double_v}}; }, str("double"))
+        sequence([](auto const&){ return Eop{Basic_type{Basic_type::Type::bool_v}}; }, keyword("bool")),
+        sequence([](auto const&){ return Eop{Basic_type{Basic_type::Type::int_v}}; }, keyword("int")),
+        sequence([](auto const&){ return Eop{Basic_type{Basic_type::Type::double_v}}; }, keyword("double"))
     )(input);
 }
 
@@ -235,119 +376,130 @@ Postfix & is a type operator returning a reference type of its operand.
 */
 
 // expression = conjunction {"||" conjunction}.
-auto eop_expression(string_view input) -> Parsed_t<Eop>
+static auto expression(string_view input, bool types) -> Parsed_t<Eop>
 {
+    auto const operand = [types](string_view text){ return conjunction(text, types); };
     return sequence(
         [](auto const& conjunction, auto const& conjunctions)
         {
             return Eop{Expression{conjunction, conjunctions}};
         },
-        eop_conjunction,
-        repeat(chain(token(str("||")), [](auto){ return eop_conjunction; }))
+        operand,
+        repeat(chain(token(str("||")), [operand](auto){ return operand; }))
     )(input);
 }
 
 // conjunction = equality {"&&" equality}.
-auto eop_conjunction(string_view input) -> Parsed_t<Eop>
+static auto conjunction(string_view input, bool types) -> Parsed_t<Eop>
 {
+    auto const operand = [types](string_view text){ return equality(text, types); };
     return sequence(
         [](auto const& expression, auto const& expressions)
         {
             return Eop{Conjunction{expression, expressions}};
         },
-        eop_equality,
-        repeat(chain(token(str("&&")), [](auto){ return eop_equality; }))
+        operand,
+        repeat(chain(token(str("&&")), [operand](auto){ return operand; }))
     )(input);
 }
 
 // equality = relational {("==" | "!=") relational}.
-auto eop_equality(string_view input) -> Parsed_t<Eop>
+static auto equality(string_view input, bool types) -> Parsed_t<Eop>
 {
+    auto const operand = [types](string_view text){ return relational(text, types); };
     return sequence(
         [](auto const& relational, auto const& relationals)
         {
             return Eop{Equality{relational, relationals}};
         },
-        eop_relational,
+        operand,
         repeat(
             choice(
-                op_pair("==", eop_relational, Equality::Type::eq_v),
-                op_pair("!=", eop_relational, Equality::Type::ne_v)
+                op_pair("==", operand, Equality::Type::eq_v),
+                op_pair("!=", operand, Equality::Type::ne_v)
             )
         )
     )(input);
 }
 
 // relational = additive {("<" | ">" | "<=" | ">=") additive}.
-auto eop_relational(string_view input) -> Parsed_t<Eop>
+static auto relational(string_view input, bool types) -> Parsed_t<Eop>
 {
+    auto const operand = [types](string_view text){ return additive(text, types); };
     return sequence(
         [](auto const& additive, auto const& additives)
         {
             return Eop{Relational{additive, additives}};
         },
-        eop_additive,
+        operand,
         repeat(
             choice(
-                op_pair("<", eop_additive, Relational::Type::lt_v),
-                op_pair(">", eop_additive, Relational::Type::gt_v),
-                op_pair("<=", eop_additive, Relational::Type::le_v),
-                op_pair(">=", eop_additive, Relational::Type::ge_v)
+                op_pair("<", operand, Relational::Type::lt_v),
+                op_pair(">", operand, Relational::Type::gt_v),
+                op_pair("<=", operand, Relational::Type::le_v),
+                op_pair(">=", operand, Relational::Type::ge_v)
             )
         )
     )(input);
 }
 
 // additive = multiplicative {("+" | "-") multiplicative}.
-auto eop_additive(string_view input) -> Parsed_t<Eop>
+static auto additive(string_view input, bool types) -> Parsed_t<Eop>
 {
+    auto const operand = [types](string_view text){ return multiplicative(text, types); };
     return sequence(
         [](auto const& multiplicative, auto const& multiplicatives)
         {
             return Eop{Additive{multiplicative, multiplicatives}};
         },
-        eop_multiplicative,
+        operand,
         repeat(
             choice(
-                op_pair("+", eop_multiplicative, Additive::Type::plus_v),
-                op_pair("-", eop_multiplicative, Additive::Type::minus_v)
+                op_pair("+", operand, Additive::Type::plus_v),
+                op_pair("-", operand, Additive::Type::minus_v)
             )
         )
     )(input);
 }
 
 // multiplicative = prefix {("*" | "/" | "%") prefix}.
-auto eop_multiplicative(string_view input) -> Parsed_t<Eop>
+static auto multiplicative(string_view input, bool types) -> Parsed_t<Eop>
 {
+    auto const operand = [types](string_view text){ return prefix(text, types); };
     return sequence(
         [](auto const& index, auto const& indexes)
         {
             return Eop{Multiplicative{index, indexes}};
         },
-        eop_prefix,
+        operand,
         repeat(
             choice(
-                op_pair("*", eop_prefix, Multiplicative::Type::mul_v),
-                op_pair("/", eop_prefix, Multiplicative::Type::quot_v),
-                op_pair("%", eop_prefix, Multiplicative::Type::rem_v)
+                op_pair("*", operand, Multiplicative::Type::mul_v),
+                op_pair("/", operand, Multiplicative::Type::quot_v),
+                op_pair("%", operand, Multiplicative::Type::rem_v)
             )
         )
     )(input);
 }
 
 // prefix = ["-" | "!" | "const"] postfix.
-auto eop_prefix(string_view input) -> Parsed_t<Eop>
+static auto prefix(string_view input, bool types) -> Parsed_t<Eop>
 {
+   auto const operand = [types](string_view text){ return postfix(text, types); };
    return sequence(
         [](auto const& value)
         {
             return Eop{Prefix{value}};
         },
         choice(
-            op_pair("-", eop_postfix, Prefix::Type::neg_v),
-            op_pair("!", eop_postfix, Prefix::Type::not_v),
-            op_pair("const ", eop_postfix, Prefix::Type::const_v),
-            op_pair("", eop_postfix, Prefix::Type::none_v)
+            op_pair("-", operand, Prefix::Type::neg_v),
+            op_pair("!", operand, Prefix::Type::not_v),
+            sequence(
+                [](auto, auto const& value){ return std::pair{Prefix::Type::const_v, value}; },
+                token(keyword("const")),
+                operand
+            ),
+            op_pair("", operand, Prefix::Type::none_v)
         )
     )(input);
 }
@@ -364,14 +516,14 @@ auto eop_ref(string_view input) -> Parsed_t<Eop>
 }
 
 // postfix = primary {"." identifier | "(" [expression_list] ")" | "[" expression "]" | "&"}.
-auto eop_postfix(string_view input) -> Parsed_t<Eop>
+static auto postfix(string_view input, bool types) -> Parsed_t<Eop>
 {
     return sequence(
         [](auto const& primary, auto const& post)
         {
             return Eop{Postfix{primary, post}};
         },
-        eop_primary,
+        [types](string_view text){ return primary(text, types); },
         repeat(
             choice(
                 sequence(
@@ -407,12 +559,12 @@ auto eop_typename(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Typename{}};
         },
-        str("typename")
+        keyword("typename")
     )(input);
 }
 
 // primary = literal | identifier | "(" expression ")" | basic_type | template_name | "typename".
-auto eop_primary(string_view input) -> Parsed_t<Eop>
+static auto primary(string_view input, bool types) -> Parsed_t<Eop>
 {
     return sequence(
         [](auto const& x)
@@ -424,21 +576,9 @@ auto eop_primary(string_view input) -> Parsed_t<Eop>
                 [](auto const& x){ return std::pair{x, false}; },
                 eop_typename
             ),
-            sequence( // See Templates (2.)
+            sequence(
                 [](auto const& x){ return std::pair{x, false}; },
-                [](string_view inp) -> Parsed_t<Eop>
-                {
-                    auto const pos = std::find_if(
-                        std::cbegin(template_names),
-                        std::cend(template_names),
-                        [inp](auto const& st){ return inp.starts_with(st.c_str()); }
-                    );
-                    if (pos != std::cend(template_names)) {
-                       return {{Eop{Identifier{*pos}}, inp.substr(pos->size())}};
-                    } else {
-                        return {};
-                    }
-                }
+                [types](string_view text){ return template_name_or_identifier(text, types); }
             ),
             sequence(
                 [](auto const& x){ return std::pair{x, false}; },
@@ -453,13 +593,24 @@ auto eop_primary(string_view input) -> Parsed_t<Eop>
             sequence(
                 [](auto const& x){ return std::pair{x, false}; },
                 eop_literal
-            ),
-            sequence(
-                [](auto const& x){ return std::pair{x, false}; },
-                eop_identifier
             )
         )
     )(input);
+}
+
+auto eop_expression(string_view input) -> Parsed_t<Eop> { return expression(input, false); }
+auto eop_conjunction(string_view input) -> Parsed_t<Eop> { return conjunction(input, false); }
+auto eop_equality(string_view input) -> Parsed_t<Eop> { return equality(input, false); }
+auto eop_relational(string_view input) -> Parsed_t<Eop> { return relational(input, false); }
+auto eop_additive(string_view input) -> Parsed_t<Eop> { return additive(input, false); }
+auto eop_multiplicative(string_view input) -> Parsed_t<Eop> { return multiplicative(input, false); }
+auto eop_prefix(string_view input) -> Parsed_t<Eop> { return prefix(input, false); }
+auto eop_postfix(string_view input) -> Parsed_t<Eop> { return postfix(input, false); }
+auto eop_primary(string_view input) -> Parsed_t<Eop> { return primary(input, false); }
+
+static auto type_expression(string_view input) -> Parsed_t<Eop>
+{
+    return expression(input, true);
 }
 
 // expression_list = expression {"," expression}.
@@ -492,7 +643,7 @@ auto eop_enumeration(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Enumeration{name, values}};
         },
-        str("enum"),
+        keyword("enum"),
         separator,
         token(eop_identifier),
         symbol('{'),
@@ -552,7 +703,7 @@ auto eop_structure(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Structure{name, body}};
         },
-        str("struct"),
+        keyword("struct"),
         separator,
         token(eop_structure_name),
         maybe(eop_structure_body),
@@ -583,7 +734,7 @@ auto eop_structure_body(string_view input) -> Parsed_t<Eop>
         },
         symbol('{'),
         repeat(token(eop_member)),
-        symbol('}')
+        token(symbol('}'))
     )(input);
 }
 
@@ -607,7 +758,7 @@ auto eop_member(string_view input) -> Parsed_t<Eop>
     )(input);
 }
 
-// data_member = expression identifier ["[" expression "]"] ";".
+// data_member = type_expression identifier ["[" expression "]"] ";".
 auto eop_data_member(string_view input) -> Parsed_t<Eop>
 {
     return sequence(
@@ -615,8 +766,8 @@ auto eop_data_member(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Data_member{type, name, index}};
         },
-        eop_expression,
-        separator,
+        type_expression,
+        whitespace,
         token(eop_identifier),
         maybe(
             sequence(
@@ -677,9 +828,9 @@ auto eop_assign(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Assign{parameter, body}};
         },
-        str("void"),
+        keyword("void"),
         separator,
-        token(str("operator")),
+        token(keyword("operator")),
         symbol('='),
         token(symbol('(')),
         eop_parameter,
@@ -688,16 +839,19 @@ auto eop_assign(string_view input) -> Parsed_t<Eop>
     )(input);
 }
 
-// apply = expression "operator" "(" ")" "(" [parameter_list] ")" body.
+// apply = (type_expression | "void") "operator" "(" ")" "(" [parameter_list] ")" body.
 auto eop_apply(string_view input) -> Parsed_t<Eop>
 {
     return sequence(
         [](auto const& type, auto, auto, auto, auto, auto, auto const& parameters, auto, auto const& body){
             return Eop{Apply{type, parameters, body}};
         },
-        eop_expression,
-        separator,
-        token(str("operator")),
+        choice(
+            sequence([](auto const&){ return std::optional<Eop>{}; }, keyword("void")),
+            sequence([](auto const& type){ return std::optional{type}; }, type_expression)
+        ),
+        whitespace,
+        token(keyword("operator")),
         symbol('('),
         token(symbol(')')),
         symbol('('),
@@ -707,7 +861,7 @@ auto eop_apply(string_view input) -> Parsed_t<Eop>
     )(input);
 }
 
-// index = expression "operator" "[" "]" "(" parameter ")" body.
+// index = type_expression "operator" "[" "]" "(" parameter ")" body.
 auto eop_index(string_view input) -> Parsed_t<Eop>
 {
     return sequence(
@@ -715,9 +869,9 @@ auto eop_index(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Index{type, index, body}};
         },
-        eop_expression,
-        separator,
-        token(str("operator")),
+        type_expression,
+        whitespace,
+        token(keyword("operator")),
         symbol('['),
         token(symbol(']')),
         symbol('('),
@@ -770,7 +924,7 @@ argument expression is bound to the corresponding parameter, and the body
 of the procedure is executed.
 */
 
-// procedure = (expression | "void") procedure_name "(" [parameter_list] ")" (body | ";").
+// procedure = (type_expression | "void") procedure_name "(" [parameter_list] ")" (body | ";").
 auto eop_procedure(string_view input) -> Parsed_t<Eop>
 {
     return sequence(
@@ -779,8 +933,8 @@ auto eop_procedure(string_view input) -> Parsed_t<Eop>
             return Eop{Procedure{type, name, parameters, body}};
         },
         choice(
-            sequence([](auto const& expression){ return std::optional<Eop>{expression}; }, eop_expression),
-            sequence([](auto const&){ return std::optional<Eop>{}; }, str("void"))
+            sequence([](auto const& type){ return std::optional<Eop>{type}; }, type_expression),
+            sequence([](auto const&){ return std::optional<Eop>{}; }, keyword("void"))
         ),
         maybe(separator),
         token(eop_procedure_name),
@@ -803,7 +957,7 @@ auto eop_procedure_name(string_view input) -> Parsed_t<Eop>
     )(input);
 }
 
-// operator = "operator" ("==" | "<" | "+" | "-" | "*" | "/" | "%").
+// operator = "operator==" | "operator<" | "operator+" | "operator-" | "operator*" | "operator/" | "operator%".
 auto eop_operator(string_view input) -> Parsed_t<Eop>
 {
     return sequence(
@@ -811,7 +965,7 @@ auto eop_operator(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Operator{value}};
         },
-        str("operator"),
+        keyword("operator"),
         choice(
             sequence([](auto){ return Operator::Type::eq_v; }, str("==")),
             sequence([](auto){ return Operator::Type::lt_v; }, str("<")),
@@ -837,7 +991,7 @@ auto eop_parameter_list(string_view input) -> Parsed_t<Eop>
     )(input);
 }
 
-// parameter = expression [identifier].
+// parameter = type_expression [identifier].
 auto eop_parameter(string_view input) -> Parsed_t<Eop>
 {
     return sequence(
@@ -845,7 +999,7 @@ auto eop_parameter(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Parameter{type, name}};
         },
-        eop_expression,
+        type_expression,
         maybe(token(eop_identifier))
     )(input);
 }
@@ -956,7 +1110,7 @@ auto eop_assignment(string_view input) -> Parsed_t<Eop>
     )(input);
 }
 
-// construction = expression identifier [initialization] ";".
+// construction = type_expression identifier [initialization] ";".
 auto eop_construction(string_view input) -> Parsed_t<Eop>
 {
     return sequence(
@@ -964,7 +1118,7 @@ auto eop_construction(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Construction{type, name, initialization}};
         },
-        eop_expression,
+        type_expression,
         token(eop_identifier),
         maybe(eop_initialization),
         whitespace,
@@ -1020,14 +1174,8 @@ auto eop_return(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Return{value}};
         },
-        str("return"),
-        maybe(
-            sequence(
-                [](auto, auto const& expression){ return expression; },
-                separator,
-                token(eop_expression)
-            )
-        ),
+        keyword("return"),
+        maybe(token(eop_expression)),
         whitespace,
         symbol(';')
     )(input);
@@ -1041,7 +1189,7 @@ auto eop_conditional(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Conditional{condition, true_statement, false_statement}};
         },
-        str("if"),
+        keyword("if"),
         token(symbol('(')),
         eop_expression,
         token(symbol(')')),
@@ -1049,7 +1197,7 @@ auto eop_conditional(string_view input) -> Parsed_t<Eop>
         maybe(
             sequence(
                 [](auto, auto const& statement){ return statement; },
-                token(str("else")),
+                token(keyword("else")),
                 eop_statement
             )
         )
@@ -1064,13 +1212,13 @@ auto eop_switch(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Switch{conditional, cases}};
         },
-        str("switch"),
+        keyword("switch"),
         token(symbol('(')),
         eop_expression,
         token(symbol(')')),
         symbol('{'),
         repeat(token(eop_case)),
-        symbol('}')
+        token(symbol('}'))
     )(input);
 }
 
@@ -1082,8 +1230,8 @@ auto eop_case(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Case{condition, statements}};
         },
-        str("case"),
-        separator,
+        keyword("case"),
+        whitespace,
         token(eop_expression),
         symbol(':'),
         repeat(
@@ -1104,7 +1252,7 @@ auto eop_while(string_view input) -> Parsed_t<Eop>
         {
             return Eop{While{condition, statement}};
         },
-        str("while"),
+        keyword("while"),
         token(symbol('(')),
         eop_expression,
         token(symbol(')')),
@@ -1116,14 +1264,13 @@ auto eop_while(string_view input) -> Parsed_t<Eop>
 auto eop_do(string_view input) -> Parsed_t<Eop>
 {
     return sequence(
-        [](auto, auto, auto const& statement, auto, auto, auto const& condition, auto, auto, auto)
+        [](auto, auto const& statement, auto, auto, auto const& condition, auto, auto, auto)
         {
             return Eop{Do{condition, statement}};
         },
-        str("do"),
-        separator,
+        keyword("do"),
         token(eop_statement),
-        token(str("while")),
+        token(keyword("while")),
         symbol('('),
         token(eop_expression),
         symbol(')'),
@@ -1142,7 +1289,7 @@ auto eop_compound(string_view input) -> Parsed_t<Eop>
         },
         symbol('{'),
         repeat(token(eop_statement)),
-        symbol('}')
+        token(symbol('}'))
     )(input);
 }
 
@@ -1154,7 +1301,7 @@ auto eop_break(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Break{}};
         },
-        str("break"),
+        keyword("break"),
         whitespace,
         symbol(';')
     )(input);
@@ -1168,14 +1315,14 @@ auto eop_goto(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Goto{value}};
         },
-        str("goto"),
+        keyword("goto"),
         separator,
         token(eop_identifier),
         symbol(';')
     )(input);
 }
 
-// typedef = "typedef" expression identifier ";".
+// typedef = "typedef" type_expression identifier ";".
 auto eop_typedef(string_view input) -> Parsed_t<Eop>
 {
     return sequence(
@@ -1183,9 +1330,9 @@ auto eop_typedef(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Typedef{type, name}};
         },
-        str("typedef"),
-        separator,
-        token(eop_expression),
+        keyword("typedef"),
+        whitespace,
+        token(type_expression),
         eop_identifier,
         whitespace,
         symbol(';')
@@ -1204,9 +1351,12 @@ by corresponding template arguments. These template arguments are either
 given explicitly as the delimited expression list in the template_name or, for
 procedures, may be deduced from the procedure argument types.
 
-(2.) To disambiguate between the use of < and > as relations or as template name delimiters,
-once a structure_name or procedure_name is parsed as part of a template, it becomes a
-terminal symbol.
+(2.) A type_expression tries a template name before an ordinary expression.
+In other expressions, a delimited template name is accepted unless a new
+operand follows its closing >. A following ( selects a template call;
+parentheses around comparisons can select the comparison interpretation.
+The closing > cannot be the first character of >=. No remembered names
+or global state are used.
 
 A template structure can be specialized, providing an alternative defini-
 tion for the template that is considered when the arguments match before
@@ -1242,7 +1392,7 @@ auto eop_specialization(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Specialization{name, arguments, body}};
         },
-        str("struct"),
+        keyword("struct"),
         separator,
         token(eop_structure_name),
         symbol('<'),
@@ -1261,7 +1411,7 @@ auto eop_template_decl(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Template_decl{parameters, constraint}};
         },
-        str("template"),
+        keyword("template"),
         token(symbol('<')),
         maybe(eop_parameter_list),
         whitespace,
@@ -1276,7 +1426,7 @@ auto eop_template_decl(string_view input) -> Parsed_t<Eop>
     )(input);
 }
 
-// constraint = "requires" "(" expression ")".
+// constraint = "requires" "(" [expression] ")".
 auto eop_constraint(string_view input) -> Parsed_t<Eop>
 {
     return sequence(
@@ -1284,7 +1434,7 @@ auto eop_constraint(string_view input) -> Parsed_t<Eop>
         {
             return Eop{Constraint{Eop{value}}};
         },
-        str("requires"),
+        keyword("requires"),
         token(symbol('(')),
         maybe(eop_expression),
         whitespace,
@@ -1292,28 +1442,14 @@ auto eop_constraint(string_view input) -> Parsed_t<Eop>
     )(input);
 }
 
-// template_name  = (structure_name | procedure_name) ["<" additive_list ">"].
+// template_name = (identifier | operator) ["<" additive_list ">"].
+// type_expression = expression, preferring template_name at each primary.
 auto eop_template_name(string_view input) -> Parsed_t<Eop>
 {
-    return sequence(
-        [](auto const& name, auto const& arguments)
-        {
-            template_names.emplace_back(fmt(name)); // See Templates (2.)
-            return Eop{Template_name{name, arguments}};
-        },
-        choice(
-            eop_structure_name,
-            eop_procedure_name
-        ),
-        maybe(
-            sequence(
-                [](auto, auto const& arguments, auto, auto){ return arguments; },
-                token(symbol('<')),
-                eop_additive_list,
-                whitespace,
-                symbol('>')
-            )
-        )
+    return choice(
+        explicit_template_name,
+        sequence([](auto const& name){ return Eop{Template_name{name, {}}}; },
+            choice(eop_identifier, eop_operator))
     )(input);
 }
 
@@ -1353,7 +1489,7 @@ auto eop_declaration(string_view input) -> Parsed_t<Eop>
     )(input);
 }
 
-// declaration_list = {declaration eol}.
+// declaration_list = {declaration}.
 auto eop_declaration_list(string_view input) -> Parsed_t<Eop>
 {
     return sequence(

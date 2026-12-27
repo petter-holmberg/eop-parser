@@ -129,7 +129,7 @@ std::string json_array(auto const& value, std::ranges::range auto const& rng, au
     std::string csv;
     csv += json_formatter(value);
     for (auto const& val : rng) {
-        csv += formatter(val);
+        csv += ',' + formatter(val);
     }
     return '[' + csv + ']';
 }
@@ -177,6 +177,7 @@ public:
     friend std::string json(Eop const& x);
 
     friend Eop prune(Eop const& x, Eval& eval);
+    friend struct Pruning;
 };
 
 std::string fmt(std::same_as<std::optional<Eop>> auto const& x)
@@ -522,6 +523,7 @@ struct Postfix
     {
         std::string ret{'['};
         for (auto const& p : post) {
+            if (ret.size() > 1) ret += ',';
             switch (p.first) {
                 case Postfix::Type::id_v:
                     ret += json_object(
@@ -710,7 +712,7 @@ Eop prune(Assign const& x, Eval& eval);
 
 struct Apply
 {
-    Eop type;
+    std::optional<Eop> type;
     std::optional<Eop> parameters;
     Eop body;
 };

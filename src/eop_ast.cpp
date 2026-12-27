@@ -27,6 +27,13 @@ For more information, please refer to <http://unlicense.org>
 
 #include <optional>
 #include <memory>
+#include <limits>
+#include <cstdint>
+#include <cmath>
+#include <charconv>
+#include <algorithm>
+#include <array>
+#include <stdexcept>
 
 #include "eop_ast.h"
 
@@ -72,7 +79,238 @@ string json(Eop const& x)
 
 Eop prune(Eop const& x, Eval& eval)
 {
+    eval = {};
     return x.self_->prune_(eval);
+}
+
+struct Pruning
+{
+    template <typename T>
+    static T const* get(Eop const& node)
+    {
+        auto const* model = dynamic_cast<Eop::Model<T> const*>(node.self_.get());
+        return model ? &model->data_ : nullptr;
+    }
+
+    static bool has_label(Eop const& node)
+    {
+        if (auto const* statement = get<Statement>(node)) {
+            return statement->label.has_value() || has_label(statement->value);
+        } else if (auto const* control = get<Control_statement>(node)) {
+            return has_label(control->value);
+        } else if (auto const* body = get<Body>(node)) {
+            return has_label(body->value);
+        } else if (auto const* conditional = get<Conditional>(node)) {
+            return has_label(conditional->true_statement) ||
+                (conditional->false_statement && has_label(*conditional->false_statement));
+        } else if (auto const* loop = get<While>(node)) {
+            return has_label(loop->statement);
+        } else if (auto const* do_loop = get<Do>(node)) {
+            return has_label(do_loop->statement);
+        } else if (auto const* compound = get<Compound>(node)) {
+            return has_label(compound->value);
+        } else if (auto const* switch_statement = get<Switch>(node)) {
+            return has_label(switch_statement->cases);
+        } else if (auto const* case_statement = get<Case>(node)) {
+            return has_label(case_statement->statements);
+        } else if (auto const* optional = get<std::optional<Eop>>(node)) {
+            return *optional && has_label(**optional);
+        } else {
+            return false;
+        }
+    }
+
+    static bool has_label(vector<Eop> const& nodes)
+    {
+        return std::ranges::any_of(nodes, [](auto const& node){ return has_label(node); });
+    }
+
+    static bool needs_scope(Eop const& node)
+    {
+        if (auto const* x = get<Statement>(node)) {
+            return needs_scope(x->value);
+        } else {
+            return get<Construction>(node) || get<Typedef>(node) || get<Conditional>(node) ||
+                get<While>(node) || get<Do>(node);
+        }
+    }
+};
+
+namespace {
+
+Eop required_statement(Eop const& value)
+{
+    return fmt(value).empty() ? Eop{Compound{{}}} : value;
+}
+
+Eop selected_statement(Eop const& value)
+{
+    if (Pruning::needs_scope(value)) {
+        return Eop{Compound{{value}}};
+    } else {
+        return value;
+    }
+}
+
+bool exact_real(double value)
+{
+    if (!std::isfinite(value)) {
+        return false;
+    } else {
+        string const text = fmt(Real{value});
+        double parsed{};
+        auto const result = std::from_chars(text.data(), text.data() + text.size(), parsed);
+        return result.ec == std::errc{} && result.ptr == text.data() + text.size() &&
+            parsed == value && std::signbit(parsed) == std::signbit(value);
+    }
+}
+
+std::optional<double> numeric_value(Eval const& eval)
+{
+    if (eval.boolean_literal) {
+        return *eval.boolean_literal ? 1.0 : 0.0;
+    } else if (eval.integer_literal) {
+        return *eval.integer_literal;
+    } else {
+        return eval.real_literal;
+    }
+}
+
+template <typename Op>
+std::optional<Eop> fold_binary(Op op, Eval const& left, Eval const& right, Eval& result)
+{
+    result = {};
+    if constexpr (std::same_as<Op, Equality::Type> || std::same_as<Op, Relational::Type>) {
+        auto const a = numeric_value(left);
+        auto const b = numeric_value(right);
+        if (a && b && std::isfinite(*a) && std::isfinite(*b)) {
+            if constexpr (std::same_as<Op, Equality::Type>) {
+                result.boolean_literal = op == Equality::Type::eq_v ? *a == *b : *a != *b;
+            } else {
+                switch (op) {
+                    case Relational::Type::lt_v: result.boolean_literal = *a < *b; break;
+                    case Relational::Type::gt_v: result.boolean_literal = *a > *b; break;
+                    case Relational::Type::le_v: result.boolean_literal = *a <= *b; break;
+                    case Relational::Type::ge_v: result.boolean_literal = *a >= *b; break;
+                }
+            }
+            return Eop{Boolean{*result.boolean_literal}};
+        } else {
+            return {};
+        }
+    } else {
+        if (left.integer_literal && right.integer_literal) {
+            std::int64_t const a = *left.integer_literal;
+            std::int64_t const b = *right.integer_literal;
+            std::optional<std::int64_t> value;
+            if constexpr (std::same_as<Op, Additive::Type>) {
+                value = op == Additive::Type::plus_v ? a + b : a - b;
+            } else {
+                if (op == Multiplicative::Type::mul_v) {
+                    value = a * b;
+                } else if (b != 0 && !(a == std::numeric_limits<int>::min() && b == -1)) {
+                    value = op == Multiplicative::Type::quot_v ? a / b : a % b;
+                }
+            }
+            // INT_MIN's positive magnitude is not an accepted integer token.
+            if (value && *value > std::numeric_limits<int>::min() && *value <= std::numeric_limits<int>::max()) {
+                result.integer_literal = static_cast<int>(*value);
+                return Eop{Integer{*result.integer_literal}};
+            } else {
+                return {};
+            }
+        } else if ((left.integer_literal || left.real_literal) && (right.integer_literal || right.real_literal)) {
+            double const a = *numeric_value(left);
+            double const b = *numeric_value(right);
+            std::optional<double> value;
+            if constexpr (std::same_as<Op, Additive::Type>) {
+                value = op == Additive::Type::plus_v ? a + b : a - b;
+            } else {
+                if (op == Multiplicative::Type::mul_v) {
+                    value = a * b;
+                } else if (op == Multiplicative::Type::quot_v && b != 0.0) {
+                    value = a / b;
+                }
+            }
+            if (value && exact_real(*value)) {
+                result.real_literal = *value;
+                return Eop{Real{*value}};
+            } else {
+                return {};
+            }
+        } else {
+            return {};
+        }
+    }
+}
+
+template <typename Node, typename Op>
+Eop prune_binary(Eop const& first, vector<pair<Op, Eop>> const& rest, Eval& eval)
+{
+    Eval accumulated;
+    Eop head = prune(first, accumulated);
+    vector<pair<Op, Eop>> tail;
+    tail.reserve(rest.size());
+    for (auto const& [op, operand] : rest) {
+        Eval current;
+        Eop value = prune(operand, current);
+        Eval folded;
+        if (auto const result = tail.empty() ? fold_binary(op, accumulated, current, folded) : std::optional<Eop>{}) {
+            head = *result;
+            accumulated = folded;
+        } else {
+            tail.emplace_back(op, value);
+            accumulated = {};
+        }
+    }
+    if (tail.empty()) {
+        eval = accumulated;
+        return head;
+    } else {
+        eval = {};
+        return Eop{Node{head, tail}};
+    }
+}
+
+template <typename Node>
+Eop prune_logical(Eop const& first, vector<Eop> const& rest, bool conjunction, Eval& eval)
+{
+    vector<Eop> operands;
+    bool stopped = false;
+    auto append = [&](Eop const& operand)
+    {
+        if (!stopped) {
+            Eval current;
+            Eop value = prune(operand, current);
+            if (operands.empty() && current.boolean_literal) {
+                if (*current.boolean_literal != conjunction) {
+                    operands.emplace_back(Eop{Boolean{*current.boolean_literal}});
+                    eval = current;
+                    stopped = true;
+                }
+            } else {
+                operands.emplace_back(value);
+                eval = {};
+            }
+        }
+    };
+    append(first);
+    for (auto const& operand : rest) {
+        append(operand);
+    }
+    if (operands.empty()) {
+        eval = {};
+        eval.boolean_literal = conjunction;
+        return Eop{Boolean{conjunction}};
+    } else if (operands.size() == 1) {
+        return operands.front();
+    } else {
+        Eop head = operands.front();
+        operands.erase(operands.begin());
+        return Eop{Node{head, operands}};
+    }
+}
+
 }
 
 string fmt(Identifier const& x)
@@ -148,7 +386,19 @@ Eop prune(Integer const& x, Eval& eval)
 
 string fmt(Real const& x)
 {
-    return std::to_string(x.value);
+    if (!std::isfinite(x.value)) {
+        throw std::domain_error("Cannot format a non-finite real");
+    } else {
+        std::array<char, 512> buffer;
+        auto const result = std::to_chars(buffer.data(), buffer.data() + buffer.size(),
+            x.value, std::chars_format::fixed);
+        if (result.ec != std::errc{}) {
+            throw std::runtime_error("Real formatting failed");
+        } else {
+            string const text(buffer.data(), result.ptr);
+            return text.find('.') == string::npos ? text + ".0" : text;
+        }
+    }
 }
 
 string json(Real const& x)
@@ -213,27 +463,9 @@ Eop prune(Expression const& x, Eval& eval)
 {
     if (x.conjunctions.empty()) {
         return prune(x.conjunction, eval);
+    } else {
+        return prune_logical<Expression>(x.conjunction, x.conjunctions, false, eval);
     }
-
-    Eop conjunction{prune(x.conjunction, eval)};
-    if (eval.boolean_literal && !*eval.boolean_literal) {
-        return Eop{Boolean{false}};
-    }
-
-    vector<Eop> conjunctions;
-    conjunctions.reserve(x.conjunctions.size());
-
-    for (auto const& c : x.conjunctions)
-    {
-        Eop pc{prune(c, eval)};
-        if (eval.boolean_literal && !*eval.boolean_literal) {
-            return Eop{Boolean{false}};
-        } else {
-            conjunctions.emplace_back(pc);
-        }
-    }
-
-    return Eop{Expression{conjunction, conjunctions}};
 }
 
 string fmt(Conjunction const& x)
@@ -250,27 +482,9 @@ Eop prune(Conjunction const& x, Eval& eval)
 {
     if (x.equalities.empty()) {
         return prune(x.equality, eval);
+    } else {
+        return prune_logical<Conjunction>(x.equality, x.equalities, true, eval);
     }
-
-    Eop equality{prune(x.equality, eval)};
-    if (eval.boolean_literal && *eval.boolean_literal) {
-        return Eop{Boolean{true}};
-    }
-
-    vector<Eop> equalities;
-    equalities.reserve(x.equalities.size());
-
-    for (auto const& e : x.equalities)
-    {
-        Eop pe{prune(e, eval)};
-        if (eval.boolean_literal && *eval.boolean_literal) {
-            return Eop{Boolean{true}};
-        } else {
-            equalities.emplace_back(pe);
-        }
-    }
-
-    return Eop{Conjunction{equality, equalities}};
 }
 
 string fmt(Equality const& x)
@@ -285,87 +499,7 @@ string json(Equality const& x)
 
 Eop prune(Equality const& x, Eval& eval)
 {
-    Eval prev_eval{eval};
-    vector relationals{pair{Equality::Type::eq_v, prune(x.relational, prev_eval)}};
-
-    for (auto const& [op, rel] : x.relationals)
-    {
-        Eval cur_eval{eval};
-        auto relational = prune(rel, cur_eval);
-        if (prev_eval.boolean_literal && cur_eval.boolean_literal) {
-            switch (op) {
-                case Equality::Type::eq_v:
-                    cur_eval.boolean_literal = *prev_eval.boolean_literal == *cur_eval.boolean_literal;
-                    break;
-                case Equality::Type::ne_v:
-                    cur_eval.boolean_literal = *prev_eval.boolean_literal != *cur_eval.boolean_literal;
-                    break;
-            }
-            relationals.back().second = Eop{Boolean{*cur_eval.boolean_literal}};
-            break;
-        } else if (prev_eval.integer_literal && cur_eval.integer_literal) {
-            switch (op) {
-                case Equality::Type::eq_v:
-                    cur_eval.boolean_literal = *prev_eval.integer_literal == *cur_eval.integer_literal;
-                    break;
-                case Equality::Type::ne_v:
-                    cur_eval.boolean_literal = *prev_eval.integer_literal != *cur_eval.integer_literal;
-                    break;
-            }
-            cur_eval.integer_literal.reset();
-            relationals.back().second = Eop{Boolean{*cur_eval.boolean_literal}};
-            break;
-        } else if (prev_eval.integer_literal && cur_eval.real_literal) {
-            switch (op) {
-                case Equality::Type::eq_v:
-                    cur_eval.boolean_literal = *prev_eval.integer_literal == *cur_eval.real_literal;
-                    break;
-                case Equality::Type::ne_v:
-                    cur_eval.boolean_literal = *prev_eval.integer_literal != *cur_eval.real_literal;
-                    break;
-            }
-            cur_eval.real_literal.reset();
-            relationals.back().second = Eop{Boolean{*cur_eval.boolean_literal}};
-            break;
-        } else if (prev_eval.real_literal && cur_eval.integer_literal) {
-            switch (op) {
-                case Equality::Type::eq_v:
-                    cur_eval.boolean_literal = *prev_eval.real_literal == *cur_eval.integer_literal;
-                    break;
-                case Equality::Type::ne_v:
-                    cur_eval.boolean_literal = *prev_eval.real_literal != *cur_eval.integer_literal;
-                    break;
-            }
-            cur_eval.integer_literal.reset();
-            relationals.back().second = Eop{Boolean{*cur_eval.boolean_literal}};
-            break;
-        } else if (prev_eval.real_literal && cur_eval.real_literal) {
-            switch (op) {
-                case Equality::Type::eq_v:
-                    cur_eval.boolean_literal = *prev_eval.real_literal == *cur_eval.real_literal;
-                    break;
-                case Equality::Type::ne_v:
-                    cur_eval.boolean_literal = *prev_eval.real_literal != *cur_eval.real_literal;
-                    break;
-            }
-            cur_eval.real_literal.reset();
-            relationals.back().second = Eop{Boolean{*cur_eval.boolean_literal}};
-            break;
-        } else {
-            relationals.emplace_back(op, relational);
-        }
-        prev_eval = cur_eval;
-    }
-
-    auto relational{relationals[0].second};
-    relationals.erase(std::begin(relationals));
-
-    if (relationals.empty()) {
-        eval = prev_eval;
-        return relational;
-    } else {
-        return Eop{Equality{relational, relationals}};
-    }
+    return prune_binary<Equality>(x.relational, x.relationals, eval);
 }
 
 string fmt(Relational const& x)
@@ -380,117 +514,7 @@ string json(Relational const& x)
 
 Eop prune(Relational const& x, Eval& eval)
 {
-    Eval prev_eval{eval};
-    vector additives{pair{Relational::Type::lt_v, prune(x.additive, prev_eval)}};
-
-    for (auto const& [op, add] : x.additives)
-    {
-        Eval cur_eval{eval};
-        auto additive = prune(add, cur_eval);
-        if (prev_eval.boolean_literal && cur_eval.boolean_literal) {
-            switch (op) {
-                case Relational::Type::lt_v:
-                    cur_eval.boolean_literal = *prev_eval.boolean_literal < *cur_eval.boolean_literal;
-                    break;
-                case Relational::Type::gt_v:
-                    cur_eval.boolean_literal = *prev_eval.boolean_literal > *cur_eval.boolean_literal;
-                    break;
-                case Relational::Type::le_v:
-                    cur_eval.boolean_literal = *prev_eval.boolean_literal <= *cur_eval.boolean_literal;
-                    break;
-                case Relational::Type::ge_v:
-                    cur_eval.boolean_literal = *prev_eval.boolean_literal >= *cur_eval.boolean_literal;
-                    break;
-            }
-            additives.back().second = Eop{Boolean{*cur_eval.boolean_literal}};
-            break;
-        } else if (prev_eval.integer_literal && cur_eval.integer_literal) {
-            switch (op) {
-                case Relational::Type::lt_v:
-                    cur_eval.boolean_literal = *prev_eval.integer_literal < *cur_eval.integer_literal;
-                    break;
-                case Relational::Type::gt_v:
-                    cur_eval.boolean_literal = *prev_eval.integer_literal > *cur_eval.integer_literal;
-                    break;
-                case Relational::Type::le_v:
-                    cur_eval.boolean_literal = *prev_eval.integer_literal <= *cur_eval.integer_literal;
-                    break;
-                case Relational::Type::ge_v:
-                    cur_eval.boolean_literal = *prev_eval.integer_literal >= *cur_eval.integer_literal;
-                    break;
-            }
-            cur_eval.integer_literal.reset();
-            additives.back().second = Eop{Boolean{*cur_eval.boolean_literal}};
-            break;
-        } else if (prev_eval.integer_literal && cur_eval.real_literal) {
-            switch (op) {
-                case Relational::Type::lt_v:
-                    cur_eval.boolean_literal = *prev_eval.integer_literal < *cur_eval.real_literal;
-                    break;
-                case Relational::Type::gt_v:
-                    cur_eval.boolean_literal = *prev_eval.integer_literal > *cur_eval.real_literal;
-                    break;
-                case Relational::Type::le_v:
-                    cur_eval.boolean_literal = *prev_eval.integer_literal <= *cur_eval.real_literal;
-                    break;
-                case Relational::Type::ge_v:
-                    cur_eval.boolean_literal = *prev_eval.integer_literal >= *cur_eval.real_literal;
-                    break;
-            }
-            cur_eval.real_literal.reset();
-            additives.back().second = Eop{Boolean{*cur_eval.boolean_literal}};
-            break;
-        } else if (prev_eval.real_literal && cur_eval.integer_literal) {
-            switch (op) {
-                case Relational::Type::lt_v:
-                    cur_eval.boolean_literal = *prev_eval.real_literal < *cur_eval.integer_literal;
-                    break;
-                case Relational::Type::gt_v:
-                    cur_eval.boolean_literal = *prev_eval.real_literal > *cur_eval.integer_literal;
-                    break;
-                case Relational::Type::le_v:
-                    cur_eval.boolean_literal = *prev_eval.real_literal <= *cur_eval.integer_literal;
-                    break;
-                case Relational::Type::ge_v:
-                    cur_eval.boolean_literal = *prev_eval.real_literal >= *cur_eval.integer_literal;
-                    break;
-            }
-            cur_eval.integer_literal.reset();
-            additives.back().second = Eop{Boolean{*cur_eval.boolean_literal}};
-            break;
-        } else if (prev_eval.real_literal && cur_eval.real_literal) {
-            switch (op) {
-                case Relational::Type::lt_v:
-                    cur_eval.boolean_literal = *prev_eval.real_literal < *cur_eval.real_literal;
-                    break;
-                case Relational::Type::gt_v:
-                    cur_eval.boolean_literal = *prev_eval.real_literal > *cur_eval.real_literal;
-                    break;
-                case Relational::Type::le_v:
-                    cur_eval.boolean_literal = *prev_eval.real_literal <= *cur_eval.real_literal;
-                    break;
-                case Relational::Type::ge_v:
-                    cur_eval.boolean_literal = *prev_eval.real_literal >= *cur_eval.real_literal;
-                    break;
-            }
-            cur_eval.real_literal.reset();
-            additives.back().second = Eop{Boolean{*cur_eval.boolean_literal}};
-            break;
-        } else {
-            additives.emplace_back(op, additive);
-        }
-        prev_eval = cur_eval;
-    }
-
-    auto additive{additives[0].second};
-    additives.erase(std::begin(additives));
-
-    if (additives.empty()) {
-        eval = prev_eval;
-        return additive;
-    } else {
-        return Eop{Relational{additive, additives}};
-    }
+    return prune_binary<Relational>(x.additive, x.additives, eval);
 }
 
 string fmt(Additive const& x)
@@ -505,69 +529,7 @@ string json(Additive const& x)
 
 Eop prune(Additive const& x, Eval& eval)
 {
-    Eval prev_eval{eval};
-    vector multiplicatives{pair{Additive::Type::plus_v, prune(x.multiplicative, prev_eval)}};
-
-    for (auto const& [op, mul] : x.multiplicatives)
-    {
-        Eval cur_eval{eval};
-        auto multiplicative = prune(mul, cur_eval);
-        if (prev_eval.integer_literal && cur_eval.integer_literal) {
-            switch (op) {
-                case Additive::Type::plus_v:
-                    cur_eval.integer_literal = *prev_eval.integer_literal + *cur_eval.integer_literal;
-                    break;
-                case Additive::Type::minus_v:
-                    cur_eval.integer_literal = *prev_eval.integer_literal - *cur_eval.integer_literal;
-                    break;
-            }
-            multiplicatives.back().second = Eop{Integer{*cur_eval.integer_literal}};
-        } else if (prev_eval.integer_literal && cur_eval.real_literal) {
-            switch (op) {
-                case Additive::Type::plus_v:
-                    cur_eval.real_literal = *prev_eval.integer_literal + *cur_eval.real_literal;
-                    break;
-                case Additive::Type::minus_v:
-                    cur_eval.real_literal = *prev_eval.integer_literal - *cur_eval.real_literal;
-                    break;
-            }
-            multiplicatives.back().second = Eop{Real{*cur_eval.real_literal}};
-        } else if (prev_eval.real_literal && cur_eval.integer_literal) {
-            switch (op) {
-                case Additive::Type::plus_v:
-                    cur_eval.real_literal = *prev_eval.real_literal + *cur_eval.integer_literal;
-                    break;
-                case Additive::Type::minus_v:
-                    cur_eval.real_literal = *prev_eval.real_literal - *cur_eval.integer_literal;
-                    break;
-            }
-            multiplicatives.back().second = Eop{Real{*cur_eval.real_literal}};
-            cur_eval.integer_literal.reset();
-        } else if (prev_eval.real_literal && cur_eval.real_literal) {
-            switch (op) {
-                case Additive::Type::plus_v:
-                    cur_eval.real_literal = *prev_eval.real_literal + *cur_eval.real_literal;
-                    break;
-                case Additive::Type::minus_v:
-                    cur_eval.real_literal = *prev_eval.real_literal - *cur_eval.real_literal;
-                    break;
-            }
-            multiplicatives.back().second = Eop{Real{*cur_eval.real_literal}};
-        } else {
-            multiplicatives.emplace_back(pair{op, multiplicative});
-        }
-        prev_eval = cur_eval;
-    }
-
-    auto multiplicative{multiplicatives[0].second};
-    multiplicatives.erase(std::begin(multiplicatives));
-
-    if (multiplicatives.empty()) {
-        eval = prev_eval;
-        return multiplicative;
-    } else {
-        return Eop{Additive{multiplicative, multiplicatives}};
-    }
+    return prune_binary<Additive>(x.multiplicative, x.multiplicatives, eval);
 }
 
 string fmt(Multiplicative const& x)
@@ -582,91 +544,7 @@ string json(Multiplicative const& x)
 
 Eop prune(Multiplicative const& x, Eval& eval)
 {
-    Eval prev_eval{eval};
-    vector prefixes{pair{Multiplicative::Type::mul_v, prune(x.prefix, prev_eval)}};
-
-    for (auto const& [op, pre] : x.prefixes)
-    {
-        Eval cur_eval{eval};
-        auto prefix = prune(pre, cur_eval);
-
-        if (prev_eval.integer_literal && cur_eval.integer_literal) {
-            switch (op) {
-                case Multiplicative::Type::mul_v:
-                    cur_eval.integer_literal = *prev_eval.integer_literal * *cur_eval.integer_literal;
-                    prefixes.back().second = Eop{Integer{*cur_eval.integer_literal}};
-                    break;
-                case Multiplicative::Type::quot_v:
-                    if (*cur_eval.integer_literal == 0) {
-                        prefixes.emplace_back(pair{op, prefix});
-                    } else {
-                        prefixes.back().second = Eop{Integer{*cur_eval.integer_literal}};
-                    }
-                    break;
-                case Multiplicative::Type::rem_v:
-                    cur_eval.integer_literal = *prev_eval.integer_literal % *cur_eval.integer_literal;
-                    prefixes.back().second = Eop{Integer{*cur_eval.integer_literal}};
-                    break;
-            }
-        } else if (prev_eval.integer_literal && cur_eval.real_literal) {
-            switch (op) {
-                case Multiplicative::Type::mul_v:
-                    cur_eval.real_literal = *prev_eval.integer_literal * *cur_eval.real_literal;
-                    prefixes.back().second = Eop{Real{*cur_eval.real_literal}};
-                    break;
-                case Multiplicative::Type::quot_v:
-                    cur_eval.real_literal = *prev_eval.integer_literal / *cur_eval.real_literal;
-                    prefixes.back().second = Eop{Real{*cur_eval.real_literal}};
-                    break;
-                case Multiplicative::Type::rem_v:
-                    prefixes.emplace_back(pair{op, prefix});
-                    break;
-            }
-        } else if (prev_eval.real_literal && cur_eval.integer_literal) {
-            switch (op) {
-                case Multiplicative::Type::mul_v:
-                    cur_eval.real_literal = *prev_eval.real_literal * *cur_eval.integer_literal;
-                    prefixes.back().second = Eop{Real{*cur_eval.real_literal}};
-                    cur_eval.integer_literal.reset();
-                    break;
-                case Multiplicative::Type::quot_v:
-                    cur_eval.real_literal = *prev_eval.real_literal / *cur_eval.integer_literal;
-                    prefixes.back().second = Eop{Real{*cur_eval.real_literal}};
-                    cur_eval.integer_literal.reset();
-                    break;
-                case Multiplicative::Type::rem_v:
-                    prefixes.emplace_back(pair{op, prefix});
-                    break;
-            }
-        } else if (prev_eval.real_literal && cur_eval.real_literal) {
-            switch (op) {
-                case Multiplicative::Type::mul_v:
-                    cur_eval.real_literal = *prev_eval.real_literal * *cur_eval.real_literal;
-                    prefixes.back().second = Eop{Real{*cur_eval.real_literal}};
-                    break;
-                case Multiplicative::Type::quot_v:
-                    cur_eval.real_literal = *prev_eval.real_literal / *cur_eval.real_literal;
-                    prefixes.back().second = Eop{Real{*cur_eval.real_literal}};
-                    break;
-                case Multiplicative::Type::rem_v:
-                    prefixes.emplace_back(pair{op, prefix});
-                    break;
-            }
-        } else {
-            prefixes.emplace_back(pair{op, prefix});
-        }
-        prev_eval = cur_eval;
-    }
-
-    auto prefix{prefixes[0].second};
-    prefixes.erase(std::begin(prefixes));
-
-    if (prefixes.empty()) {
-        eval = prev_eval;
-        return prefix;
-    } else {
-        return Eop{Multiplicative{prefix, prefixes}};
-    }
+    return prune_binary<Multiplicative>(x.prefix, x.prefixes, eval);
 }
 
 string fmt(Prefix const& x)
@@ -723,33 +601,25 @@ string json(Prefix const& x)
 
 Eop prune(Prefix const& x, Eval& eval)
 {
-    switch (x.value.first) {
-        case Prefix::Type::neg_v:
-        {
-            Eop neg = prune(x.value.second, eval);
-            if (eval.integer_literal) {
-                return Eop{Integer{-*eval.integer_literal}};
-            } else if (eval.real_literal) {
-                return Eop{Real{-*eval.real_literal}};
-            } else {
-                return Eop{Prefix{pair{x.value.first, neg}}};
-            }
-        }
-        case Prefix::Type::not_v:
-        {
-            Eop neg = prune(x.value.second, eval);
-            if (eval.boolean_literal) {
-                return Eop{Boolean{!*eval.boolean_literal}};
-            } else if (eval.integer_literal) {
-                return Eop{Integer{!*eval.integer_literal}};
-            } else {
-                return Eop{Prefix{pair{x.value.first, neg}}};
-            }
-        }
-        case Prefix::Type::const_v:
-            return Eop{Prefix{pair{x.value.first, prune(x.value.second, eval)}}};
-        case Prefix::Type::none_v:
-            return prune(x.value.second, eval);
+    Eval operand_eval;
+    Eop operand = prune(x.value.second, operand_eval);
+    if (x.value.first == Prefix::Type::none_v) {
+        eval = operand_eval;
+        return operand;
+    } else if (x.value.first == Prefix::Type::not_v && operand_eval.boolean_literal) {
+        eval.boolean_literal = !*operand_eval.boolean_literal;
+        return Eop{Boolean{*eval.boolean_literal}};
+    } else if (x.value.first == Prefix::Type::neg_v && operand_eval.integer_literal &&
+               *operand_eval.integer_literal != std::numeric_limits<int>::min()) {
+        eval.integer_literal = -*operand_eval.integer_literal;
+        return Eop{Integer{*eval.integer_literal}};
+    } else if (x.value.first == Prefix::Type::neg_v && operand_eval.real_literal &&
+               exact_real(-*operand_eval.real_literal)) {
+        eval.real_literal = -*operand_eval.real_literal;
+        return Eop{Real{*eval.real_literal}};
+    } else {
+        eval = {};
+        return Eop{Prefix{pair{x.value.first, operand}}};
     }
 }
 
@@ -804,7 +674,9 @@ string json(Postfix const& x)
 Eop prune(Postfix const& x, Eval& eval)
 {
     Eval primary_eval{eval};
-    Eop primary{prune(x.primary, primary_eval)};
+    Eop const value{prune(x.primary, primary_eval)};
+    Eop primary = primary_eval.integer_literal && !x.post.empty() && x.post.front().first == Postfix::Type::id_v
+        ? Eop{Primary{value, true}} : value;
 
     if (x.post.empty()) {
         eval = primary_eval;
@@ -851,7 +723,14 @@ string json(Primary const& x)
 
 Eop prune(Primary const& x, Eval& eval)
 {
-    return prune(x.value, eval);
+    Eop value = prune(x.value, eval);
+    string const text = fmt(value);
+    if (x.is_expression && ((!eval.boolean_literal && !eval.integer_literal && !eval.real_literal &&
+                            !Pruning::get<Identifier>(value)) || text.starts_with('-'))) {
+        return Eop{Primary{value, true}};
+    } else {
+        return value;
+    }
 }
 
 string fmt(Expression_list const& x)
@@ -1115,7 +994,7 @@ Eop prune(Assign const& x, Eval& eval)
 
 string fmt(Apply const& x)
 {
-    return fmt(x.type) + " operator()(" + fmt(x.parameters) + ')' + fmt(x.body);
+    return (x.type ? fmt(x.type) : "void") + " operator()(" + fmt(x.parameters) + ')' + fmt(x.body);
 }
 
 string json(Apply const& x)
@@ -1133,7 +1012,8 @@ string json(Apply const& x)
 Eop prune(Apply const& x, Eval& eval)
 {
     Eval type_eval{eval};
-    Eop type{prune(x.type, type_eval)};
+    std::optional<Eop> type;
+    if (x.type) type = prune(*x.type, type_eval);
 
     Eval parameters_eval{eval};
     std::optional<Eop> parameters;
@@ -1253,7 +1133,7 @@ string fmt(Procedure const& x)
         (x.type ? fmt(x.type) : "void") + ' ' +
         fmt(x.name) + '(' +
         fmt(x.parameters) + ')' +
-        fmt(x.body);
+        (x.body ? fmt(x.body) : ";");
 }
 
 string json(Procedure const& x)
@@ -1280,8 +1160,8 @@ Eop prune(Procedure const& x, Eval& eval)
         Procedure{
             x.type ? prune(x.type, type_eval) : x.type,
             prune(x.name, name_eval),
-            prune(x.parameters, parameters_eval),
-            prune(x.body, body_eval)
+            x.parameters ? std::optional<Eop>{prune(*x.parameters, parameters_eval)} : std::optional<Eop>{},
+            x.body ? std::optional<Eop>{prune(*x.body, body_eval)} : std::optional<Eop>{}
         }
     };
 }
@@ -1401,13 +1281,11 @@ string json(Statement const& x)
 
 Eop prune(Statement const& x, Eval& eval)
 {
-    Eval label_eval{eval};
-    Eop label{prune(x.label, label_eval)};
-
-    if (label_eval.label) {
-        return Eop{Statement{label, prune(x.value, eval)}};
+    Eop value = prune(x.value, eval);
+    if (x.label) {
+        return Eop{Statement{x.label, required_statement(value)}};
     } else {
-        return prune(x.value, eval);
+        return value;
     }
 }
 
@@ -1531,7 +1409,11 @@ string json(Return const& x)
 
 Eop prune(Return const& x, Eval& eval)
 {
-    return Eop{Return{prune(x.value, eval)}};
+    if (x.value) {
+        return Eop{Return{prune(*x.value, eval)}};
+    } else {
+        return Eop{x};
+    }
 }
 
 string fmt(Conditional const& x)
@@ -1554,33 +1436,31 @@ string json(Conditional const& x)
     );
 }
 
-Eop prune(Conditional const& x, Eval& eval)
+Eop prune(Conditional const& x, Eval&)
 {
-    Eval condition_eval{eval};
-    Eop condition{prune(x.condition, condition_eval)};
-
-    if (condition_eval.boolean_literal) {
-        if (*condition_eval.boolean_literal) {
-            return prune(x.true_statement, eval);
+    Eval condition_eval;
+    Eval true_eval;
+    Eval false_eval;
+    Eop condition = prune(x.condition, condition_eval);
+    auto const constant = numeric_value(condition_eval);
+    bool const drops_label = constant && (*constant != 0.0 ?
+        x.false_statement && Pruning::has_label(*x.false_statement) : Pruning::has_label(x.true_statement));
+    if (constant && std::isfinite(*constant) && !drops_label) {
+        if (*constant != 0.0) {
+            return selected_statement(prune(x.true_statement, true_eval));
+        } else if (x.false_statement) {
+            return selected_statement(prune(*x.false_statement, false_eval));
         } else {
-            return prune(x.false_statement, eval);
+            return Eop{std::optional<Eop>{}};
         }
-    } else if (condition_eval.integer_literal) {
-        if (*condition_eval.integer_literal) {
-            return prune(x.true_statement, eval);
-        } else {
-            return prune(x.false_statement, eval);
-        }
+    } else {
+        return Eop{Conditional{
+            condition,
+            required_statement(prune(x.true_statement, true_eval)),
+            x.false_statement ? std::optional<Eop>{required_statement(prune(*x.false_statement, false_eval))} :
+                std::optional<Eop>{}
+        }};
     }
-
-    Eval true_eval{eval};
-    Eop true_statement{prune(x.true_statement, true_eval)};
-
-    Eval false_eval{eval};
-    std::optional<Eop> false_statement;
-    if (x.false_statement) false_statement = prune(*x.false_statement, false_eval);
-
-    return Eop{Conditional{condition, true_statement, false_statement}};
 }
 
 string fmt(Switch const& x)
@@ -1653,23 +1533,17 @@ string json(While const& x)
     );
 }
 
-Eop prune(While const& x, Eval& eval)
+Eop prune(While const& x, Eval&)
 {
-    Eval condition_eval{eval};
-    Eop condition{prune(x.condition, condition_eval)};
-
-    if (condition_eval.boolean_literal) {
-        if (!*condition_eval.boolean_literal) {
-            return Eop{std::optional<Eop>{}};
-        }
-    } else if (condition_eval.integer_literal) {
-        if (!*condition_eval.integer_literal) {
-            return Eop{std::optional<Eop>{}};
-        }
+    Eval condition_eval;
+    Eval statement_eval;
+    Eop condition = prune(x.condition, condition_eval);
+    auto const constant = numeric_value(condition_eval);
+    if (constant && *constant == 0.0 && !Pruning::has_label(x.statement)) {
+        return Eop{std::optional<Eop>{}};
+    } else {
+        return Eop{While{condition, required_statement(prune(x.statement, statement_eval))}};
     }
-
-    Eval statement_eval{eval};
-    return Eop{While{condition, prune(x.statement, statement_eval)}};
 }
 
 string fmt(Do const& x)
@@ -1680,7 +1554,7 @@ string fmt(Do const& x)
 string json(Do const& x)
 {
     return json_eop(
-        "while",
+        "do",
         json_object(
             json_member("condition", json(x.condition)) + ',' +
             json_member("statement", json(x.statement))
@@ -1694,7 +1568,7 @@ Eop prune(Do const& x, Eval& eval)
     Eop condition{prune(x.condition, condition_eval)};
 
     Eval statement_eval{eval};
-    return Eop{Do{condition, prune(x.statement, statement_eval)}};
+    return Eop{Do{condition, required_statement(prune(x.statement, statement_eval))}};
 }
 
 string fmt(Compound const& x)
@@ -1940,17 +1814,7 @@ string fmt(vector<Eop> const& xs)
 
 string json(vector<Eop> const& xs)
 {
-    string ret{"["};
-
-    for (auto const& x : xs)
-    {
-        ret += fmt(x) + ',';
-    }
-    if (!xs.empty()) {
-        ret.resize(ret.size() - 2);
-    }
-
-    return ret + "]";
+    return json_array(xs);
 }
 
 vector<Eop> prune(vector<Eop> const& xs, Eval& eval)
@@ -1961,7 +1825,10 @@ vector<Eop> prune(vector<Eop> const& xs, Eval& eval)
     for (auto const& x : xs)
     {
         Eval member_eval{eval};
-        ret.emplace_back(prune(x, member_eval));
+        Eop value = prune(x, member_eval);
+        if (!fmt(value).empty()) {
+            ret.emplace_back(value);
+        }
     }
 
     return ret;

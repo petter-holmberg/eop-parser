@@ -33,9 +33,7 @@ For more information, please refer to <http://unlicense.org>
 
 #include "parsing.h"
 
-Parser auto character = satisfy([](char x){ return x != '\r' && x != '\n'; });
-
-extern std::vector<std::string> template_names;
+inline Parser auto character = satisfy([](char x){ return x != '\r' && x != '\n'; });
 
 template <typename T>
 auto appended_vector(std::vector<T> x, T const& y) -> std::vector<T>
