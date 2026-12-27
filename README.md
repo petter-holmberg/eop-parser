@@ -24,6 +24,18 @@ Source code can be entered over several lines. Parsing starts when the code
 ends in `;` or `}` and all parentheses, brackets and braces are closed, or
 after two empty lines in a row. Commands are recognised at the `>>` prompt,
 not inside unfinished code.
+Parse errors show the furthest position reached, with its line, column and a caret.
+
+## File input
+
+Use `eop_parser [-f] [-j] [-p] [-o file] input...` to parse complete source
+files. For example, `eop_parser -f -j -p algorithms.h` writes
+`algorithms.fmt.h` and `algorithms.h.json`, pruning before output.
+Without `-f` or `-j`, files are only checked. `-o` selects an output name
+for one input and one format. Errors go to stderr; remaining files are
+still processed. Use `-h` for help, or no arguments for the prompt.
+Source files can contain `//` comments, but not `/* */` comments or
+preprocessor lines.
 
 ## Building
 

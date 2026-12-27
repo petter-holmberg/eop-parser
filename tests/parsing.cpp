@@ -169,6 +169,21 @@ static_assert(satisfy([](auto const&){ return true; }, copied_value)("")->first.
               reference_satisfy([](auto const&){ return true; }, copied_value)("")->first.generation);
 static_assert(maybe(copied_value)("")->first->generation == reference_maybe(copied_value)("")->first->generation);
 
+constexpr auto partial = sequence([](char, char){ return 1; }, symbol('a'), symbol('b'));
+static_assert(partial("ac").position("ac") == "c");
+static_assert(choice(partial, unit(0))("ac")->second == "ac");
+static_assert(choice(partial, unit(0))("ac").position("ac") == "c");
+static_assert(maybe(partial)("ac").position("ac") == "c");
+static_assert(reduce_many(0, partial, [](int n, int){ return n + 1; })("abac").position("abac") == "c");
+static_assert(satisfy([](int){ return false; }, partial)("ab").position("ab") == "ab");
+static_assert(pass_empty(partial, unit(0))("ab").position("ab") == "ab");
+static_assert(str("==")("=x").position("=x") == "=x");
+static_assert(choice(empty<int>, partial)("ac") == partial("ac"));
+static_assert(chain(unit(0), [](int){ return partial; })("ac") == partial("ac"));
+static_assert(chain(partial, unit<int>)("ac") == partial("ac"));
+static_assert(chain(chain(symbol('a'), [](char){ return symbol('b'); }), [](char){ return symbol('c'); })("abx") ==
+    chain(symbol('a'), [](char){ return chain(symbol('b'), [](char){ return symbol('c'); }); })("abx"));
+
 int main()
 {
     std::vector<int> calls;

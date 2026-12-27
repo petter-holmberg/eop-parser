@@ -40,7 +40,67 @@ For more information, please refer to <http://unlicense.org>
 // Basic definitions
 
 template <typename T>
-using Parsed_t = std::optional<std::pair<T, std::string_view>>;
+class Parsed_t : public std::optional<std::pair<T, std::string_view>>
+{
+    using Base = std::optional<std::pair<T, std::string_view>>;
+    std::string_view reached;
+
+public:
+    using typename Base::value_type;
+    using Base::Base;
+
+    constexpr Parsed_t() = default;
+    constexpr Parsed_t(value_type const& value) : Base(value), reached(value.second) {}
+    constexpr Parsed_t(value_type&& value) : Base(std::move(value)), reached((*this)->second) {}
+    constexpr explicit Parsed_t(std::string_view input) : reached(input) {}
+    constexpr Parsed_t(Parsed_t&& result, std::string_view input)
+        : Base(std::move(static_cast<Base&>(result))),
+          reached(result.position(input).size() < input.size() ? result.position(input) : input)
+    {}
+
+    template <typename U>
+    requires std::convertible_to<U, T>
+    constexpr Parsed_t(Parsed_t<U> const& other)
+        : Base(static_cast<typename Parsed_t<U>::Base const&>(other)),
+          reached(other.furthest().value_or(std::string_view{}))
+    {}
+
+    constexpr auto furthest() const -> std::optional<std::string_view>
+    {
+        if (reached.data()) {
+            return reached;
+        } else if (*this) {
+            return (*this)->second;
+        } else {
+            return {};
+        }
+    }
+
+    constexpr auto position(std::string_view input) const -> std::string_view
+    {
+        return furthest().value_or(input);
+    }
+
+    friend constexpr bool operator==(Parsed_t const& a, Parsed_t const& b)
+    {
+        return static_cast<Base const&>(a) == static_cast<Base const&>(b) &&
+            a.furthest() == b.furthest();
+    }
+
+    template <typename> friend class Parsed_t;
+};
+
+template <typename T>
+constexpr auto failure(std::string_view input) -> Parsed_t<T>
+{
+    return Parsed_t<T>{input};
+}
+
+template <typename T>
+constexpr auto progressed(Parsed_t<T> result, std::string_view input) -> Parsed_t<T>
+{
+    return Parsed_t<T>{std::move(result), input};
+}
 
 template <typename P>
 concept Parser =
@@ -70,7 +130,7 @@ inline constexpr auto
 item = [](std::string_view input) -> Parsed_t<char>
 {
     if (input.empty()) {
-        return {};
+        return failure<char>(input);
     } else {
         return {{input[0], input.substr(1)}};
     }
@@ -96,9 +156,10 @@ operator&(P parser, F func)
     return [=](std::string_view input) -> Parser_result_t<Parser_t>
     {
         if (auto const& result = std::invoke(parser, input)) {
-            return std::invoke(std::invoke(func, result->first), result->second);
+            return progressed(std::invoke(std::invoke(func, result->first), result->second),
+                              result.position(input));
         } else {
-            return {};
+            return failure<Parser_value_t<Parser_t>>(result.position(input));
         }
     };
 }
@@ -145,12 +206,13 @@ operator^(P p, Q q)
     {
         if (auto const& pr = std::invoke(p, input)) {
             if (auto const& qr = std::invoke(q, pr->second)) {
-                return {{papply(pr->first, qr->first), qr->second}};
+                return progressed(progressed(Parsed_t<Result_t>{{papply(pr->first, qr->first), qr->second}},
+                                             qr.position(pr->second)), pr.position(input));
             } else {
-                return {};
+                return progressed(failure<Result_t>(qr.position(pr->second)), pr.position(input));
             }
         } else {
-            return {};
+            return failure<Result_t>(pr.position(input));
         }
     };
 }
@@ -186,9 +248,10 @@ sequence(F func, Ps... parsers)
                         return {{std::invoke(func, values...), rest}};
                     } else {
                         if (auto const& result = std::invoke(std::get<I>(parser_tuple), rest)) {
-                            return self.template operator()<I + 1>(self, result->second, values..., result->first);
+                            return progressed(self.template operator()<I + 1>(self, result->second, values..., result->first),
+                                              result.position(rest));
                         } else {
-                            return {};
+                            return failure<std::invoke_result_t<F, Parser_value_t<Ps>...>>(result.position(rest));
                         }
                     }
                 };
@@ -214,16 +277,12 @@ public:
     constexpr auto
     operator()(std::string_view input) const -> Parsed_t<T>
     {
-        return choice(
-            chain(
-                parser,
-                [this](auto const& thing)
-                {
-                    return reduce_many{std::invoke(func, init, thing), parser, func};
-                }
-            ),
-            unit(init)
-        )(input);
+        if (auto const& result = std::invoke(parser, input)) {
+            return progressed(reduce_many{std::invoke(func, init, result->first), parser, func}(result->second),
+                              result.position(input));
+        } else {
+            return progressed(Parsed_t<T>{{init, input}}, result.position(input));
+        }
     }
 };
 
@@ -255,9 +314,9 @@ some(P parser)
 
 template <typename T>
 inline constexpr auto
-empty = [](std::string_view) -> Parsed_t<T>
+empty = [](std::string_view input) -> Parsed_t<T>
 {
-    return {};
+    return failure<T>(input);
 };
 
 template <Parser P, Parser Q>
@@ -270,7 +329,7 @@ operator|(P p, Q q)
         if (auto const& result = std::invoke(p, input)) {
             return result;
         } else {
-            return std::invoke(q, input);
+            return progressed(std::invoke(q, input), result.position(input));
         }
     };
 }
@@ -296,7 +355,7 @@ choice(Parser auto parser, Parser auto... parsers)
                     if (auto const& result = std::invoke(std::get<I>(parser_tuple), input)) {
                         return result;
                     } else {
-                        return self.template operator()<I + 1>(self);
+                        return progressed(self.template operator()<I + 1>(self), result.position(input));
                     }
                 }
             };
@@ -324,9 +383,9 @@ pass_empty(P p, Q q)
     return [=](std::string_view input) -> Parser_result_t<Q>
     {
         if (auto const& result = std::invoke(p, input)) {
-            return {};
+            return failure<Parser_value_t<Q>>(input);
         } else {
-            return std::invoke(q, input);
+            return progressed(std::invoke(q, input), result.position(input));
         }
     };
 }
@@ -341,12 +400,13 @@ skip(Parser auto p, Parser auto q)
     {
         if (auto const& prefix = std::invoke(p, input)) {
             if (auto const& result = std::invoke(decltype(q)(followed), prefix->second)) {
-                return result;
+                return progressed(result, prefix.position(input));
             } else {
-                return std::invoke(q, input);
+                return progressed(progressed(std::invoke(q, input), result.position(prefix->second)),
+                                  prefix.position(input));
             }
         } else {
-            return std::invoke(q, input);
+            return progressed(std::invoke(q, input), prefix.position(input));
         }
     };
 }
@@ -359,16 +419,16 @@ satisfy(Pr pred, P parser = item)
     return [pred, parser](std::string_view input) -> Parsed_t<Parser_value_t<P>>
     {
         if (auto const& result = std::invoke(parser, input)) {
-            return [pred, th = result->first](std::string_view rest) -> Parsed_t<Parser_value_t<P>>
+            return [pred, th = result->first, input, point = result.position(input)](std::string_view rest) -> Parsed_t<Parser_value_t<P>>
             {
                 if (std::invoke(pred, th)) {
-                    return {{th, rest}};
+                    return progressed(Parsed_t<Parser_value_t<P>>{{th, rest}}, point);
                 } else {
-                    return {};
+                    return failure<Parser_value_t<P>>(input);
                 }
             }(result->second);
         } else {
-            return {};
+            return failure<Parser_value_t<P>>(result.position(input));
         }
     };
 }
@@ -382,7 +442,7 @@ maybe(P parser)
         if (auto const& result = chain(parser, [](auto const& thing){ return unit(std::optional{thing}); })(input)) {
             return result;
         } else {
-            return unit(std::optional<Parser_value_t<P>>{})(input);
+            return progressed(unit(std::optional<Parser_value_t<P>>{})(input), result.position(input));
         }
     };
 }
@@ -418,7 +478,7 @@ str(std::string_view match)
                 std::string{match}, {input.begin() + match.size(), input.end()}
             }};
         } else {
-            return {};
+            return failure<std::string>(input);
         }
     };
 }
@@ -442,16 +502,20 @@ token(Parser auto parser)
         if (auto const& leading = spaces(input)) {
             if (auto const& result = std::invoke(parser, leading->second)) {
                 if (auto const& rest = spaces(result->second)) {
-                    return {{std::invoke([](auto const& thing, auto){ return thing; },
-                                        result->first, rest->first), rest->second}};
+                    return progressed(progressed(progressed(Parser_result_t<decltype(parser)>{{
+                        std::invoke([](auto const& thing, auto){ return thing; }, result->first, rest->first),
+                        rest->second}}, rest.position(result->second)), result.position(leading->second)),
+                        leading.position(input));
                 } else {
-                    return {};
+                    return progressed(progressed(failure<Parser_value_t<decltype(parser)>>(rest.position(result->second)),
+                                                  result.position(leading->second)), leading.position(input));
                 }
             } else {
-                return {};
+                return progressed(failure<Parser_value_t<decltype(parser)>>(result.position(leading->second)),
+                                  leading.position(input));
             }
         } else {
-            return {};
+            return failure<Parser_value_t<decltype(parser)>>(leading.position(input));
         }
     };
 }

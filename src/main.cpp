@@ -30,6 +30,7 @@ For more information, please refer to <http://unlicense.org>
 #include "eop_ast.h"
 #include "eop_parser.h"
 #include "eop_console.h"
+#include "eop_files.h"
 
 std::string fmt(Parsed_t<Eop> const& x)
 {
@@ -67,7 +68,7 @@ auto read_entry(std::istream& input, std::ostream& output) -> std::string
     return source;
 }
 
-int main()
+int prompt()
 {
     std::string help{
         "Enter source code or one of the following commands:\n"
@@ -107,18 +108,32 @@ int main()
         } else {
             auto const uncommented = remove_comments(input);
             auto ans = token(eop_declaration)(uncommented);
-            if (ans) {
-                if (ans->second.empty()) {
-                    std::cout << "\nParsing successful!";
-                    result = {{ans->first, {}}};
-                } else {
-                    std::cout << "\nError: '" << ans->second << "' not parsed!";
-                }
+            if (ans && ans->second.empty()) {
+                std::cout << "\nParsing successful!";
+                result = {{ans->first, {}}};
             } else {
-                std::cout << "\nError: Parsing failed!";
+                std::cout << '\n' << parse_error(input, uncommented, ans.position(uncommented));
             }
         }
     }
 
     return 0;
+}
+
+int main(int argc, char** argv)
+{
+    if (argc == 1) {
+        return prompt();
+    } else {
+        auto const options = file_options(std::vector<std::string_view>{argv + 1, argv + argc});
+        if (!options.error.empty()) {
+            std::cerr << options.error << '\n' << file_usage;
+            return 2;
+        } else if (options.help) {
+            std::cout << file_usage;
+            return 0;
+        } else {
+            return process_files(options, std::cout, std::cerr);
+        }
+    }
 }

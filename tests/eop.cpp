@@ -1,6 +1,11 @@
+#include <chrono>
 #include <cmath>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -9,6 +14,7 @@
 #include "eop_ast.h"
 #include "eop_parser.h"
 #include "eop_console.h"
+#include "eop_files.h"
 
 struct Regression
 {
@@ -954,6 +960,112 @@ bool source_completion_tests()
     return passed;
 }
 
+bool parse_position_tests()
+{
+    bool passed = true;
+    auto const partial = sequence([](char a, char){ return a; }, symbol('a'), symbol('b'));
+    auto const repeated = repeat(partial)("abac");
+    auto const optional = maybe(partial)("ac");
+    if (!repeated || repeated->second != "ac" || repeated.position("abac") != "c" ||
+        !optional || optional->first || optional.position("ac") != "c") {
+        passed = false;
+        std::cerr << "Repeated or optional parser lost a swallowed failure\n";
+    }
+    for (auto const& [source, line, column] : std::vector<std::tuple<std::string, std::size_t, std::size_t>>{
+        {"int f(int x){\n    return x + ;\n}", 2, 16},
+        {"int f(int x){return x\n\n\n", 1, 22},
+        {"int f(){int while = 3;}", 1, 13},
+        {"int while = 3;", 1, 5},
+        {"void f(){x = a ! b;}", 1, 16},
+        {"bool operator<=(int x, int y){return true;}", 1, 14},
+        {"void f(){--x;}", 1, 10},
+        {"int f(){int y=*c;}", 1, 15},
+        {"int f(){x = a*&b;}", 1, 15},
+        {"void f(){pair<T, U*> x;}", 1, 20},
+        {"int f(){return 99999999999;}", 1, 16},
+        {"int f(){x = .;}", 1, 13},
+        {"@;", 1, 1},
+        {"void f(){} @", 1, 12},
+        {"int f(int x){// comment }\n    return x + ; // unchanged\n}", 2, 16},
+        {"int f(int x){\n\treturn x + ;\n}", 2, 13},
+        {"int f(int x){\r\n    return x + ;\r\n}", 2, 16}
+    }) {
+        auto const clean = remove_comments(source);
+        auto const result = token(eop_declaration)(clean);
+        auto const position = parse_position(source, clean, result.position(clean));
+        if ((result && result->second.empty()) || position.line != line || position.column != column) {
+            passed = false;
+            std::cerr << "Wrong parse position: " << line << ':' << column << '\n' <<
+                parse_error(source, clean, result.position(clean)) << '\n';
+        }
+        if (source.find("\treturn") != std::string::npos && !position.caret.starts_with('\t')) {
+            passed = false;
+            std::cerr << "Caret lost tab indentation\n";
+        }
+        if (source.find("// unchanged") != std::string::npos &&
+            position.source_line != "    return x + ; // unchanged") {
+            passed = false;
+            std::cerr << "Diagnostic lost original comment\n";
+        }
+    }
+    return passed;
+}
+
+bool file_option_tests()
+{
+    bool passed = true;
+    for (auto const& [arguments, valid] : std::vector<std::pair<std::vector<std::string_view>, bool>>{
+        {{}, false}, {{"-h"}, true}, {{"a.h"}, true},
+        {{"-f", "-j", "-p", "a.h", "b.h"}, true},
+        {{"-j", "-o", "out.json", "a.h"}, true},
+        {{"-unknown", "a.h"}, false}, {{"-o"}, false},
+        {{"-p", "a.h"}, false}, {{"-o", "out", "a.h"}, false},
+        {{"-f", "-j", "-o", "out", "a.h"}, false},
+        {{"-j", "-o", "out", "a.h", "b.h"}, false}
+    }) {
+        passed = file_options(arguments).error.empty() == valid && passed;
+    }
+    passed = output_name("dir/a.h", false) == std::filesystem::path{"dir/a.fmt.h"} &&
+        output_name("a", false) == std::filesystem::path{"a.fmt"} &&
+        output_name("dir/a.h", true) == std::filesystem::path{"dir/a.h.json"} && passed;
+    auto const folder = std::filesystem::temp_directory_path() /
+        ("eop-file-tests-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directory(folder);
+    auto const good = folder / "good.h";
+    auto const bad = folder / "bad.h";
+    std::ofstream{good} << "int f(int x){return x;}";
+    std::ofstream{bad} << "\n// leading comment\nint f(){return +;}";
+    auto options = file_options({"-f", "placeholder"});
+    options.inputs = {bad.string(), good.string()};
+    std::ostringstream output;
+    std::ostringstream errors;
+    passed = process_files(options, output, errors) == 1 &&
+        output.str().find(good.string()) != std::string::npos &&
+        errors.str().find("line 3, column") != std::string::npos &&
+        !std::filesystem::exists(output_name(bad, false)) &&
+        std::filesystem::exists(output_name(good, false)) && passed;
+    options.inputs = {folder.string(), good.string()};
+    passed = process_files(options, output, errors) == 1 &&
+        errors.str().find(folder.string() + ": Cannot read input file") != std::string::npos &&
+        output.str().find(good.string()) != std::string::npos && passed;
+    options.inputs = {good.string()};
+    options.output = (folder / "." / "good.h").string();
+    passed = process_files(options, output, errors) == 1 &&
+        errors.str().find("Refusing to overwrite") != std::string::npos && passed;
+    std::ifstream original{good};
+    std::string const text{std::istreambuf_iterator<char>{original}, {}};
+    passed = text == "int f(int x){return x;}" && passed;
+    original.close();
+    std::filesystem::remove(output_name(good, false));
+    std::filesystem::remove(good);
+    std::filesystem::remove(bad);
+    std::filesystem::remove(folder);
+    if (!passed) {
+        std::cerr << "File options regression\n";
+    }
+    return passed;
+}
+
 int main(int argc, char** argv)
 {
     bool const json_only = argc == 2 && std::string_view(argv[1]) == "--json";
@@ -1309,6 +1421,8 @@ int main(int argc, char** argv)
         passed = false;
         std::cerr << "Non-finite real arithmetic was folded\n";
     }
+    passed = file_option_tests() && passed;
+    passed = parse_position_tests() && passed;
     passed = source_completion_tests() && passed;
     passed = comment_removal_tests() && passed;
     passed = parser_stress_tests(json_only) && passed;
